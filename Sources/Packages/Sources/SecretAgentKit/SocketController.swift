@@ -61,59 +61,44 @@ extension SocketController {
     /// A session represents a connection that has been established between the two ends of the socket.
     public struct Session: Sendable {
         
-        /// Data received by the socket.
-        public let messages: AsyncStream<Data>
-
-        /// The provenance of the process that established the session.
         public let provenance: SigningRequestProvenance
-        
-        /// A FileHandle used to communicate with the socket.
         private let fileHandle: FileHandle
 
-        /// A continuation for issuing new messages.
-        private let messagesContinuation: AsyncStream<Data>.Continuation
-
-        /// A logger for the session.
-        private let logger = Logger(subsystem: "com.maxgoedjen.secretive.secretagent", category: "Session")
-        
-        /// Initializes a new Session.
-        /// - Parameter fileHandle: The FileHandle used to communicate with the socket.
         init(fileHandle: FileHandle) {
             self.fileHandle = fileHandle
             provenance = SigningRequestTracer().provenance(from: fileHandle)
-            (messages, messagesContinuation) = AsyncStream.makeStream()
-            Task { @MainActor [messagesContinuation, logger] in
-                // Create the sequence before triggering the notification to
-                // ensure it will not be missed.
-                let dataAvailableNotifications = NotificationCenter.default.notifications(named: .NSFileHandleDataAvailable, object: fileHandle)
+        }
 
-                fileHandle.waitForDataInBackgroundAndNotify()
-
-                for await _ in dataAvailableNotifications {
-                    let data = fileHandle.availableData
-                    guard !data.isEmpty else {
-                        logger.debug("Socket controller received empty data, ending continuation.")
-                        messagesContinuation.finish()
-                        try? fileHandle.close()
-                        return
-                    }
-                    messagesContinuation.yield(data)
-                    logger.debug("Socket controller yielded data.")
-                }
+        /// Keep reading while a prompt is open. EOF cancels the pending request,
+        /// and the single responder preserves the ordering of session bindings and signatures.
+        public func serve(_ process: @escaping @Sendable (AsyncStream<Data>) async throws -> Void) async throws {
+            let (messages, continuation) = AsyncStream<Data>.makeStream(bufferingPolicy: .bufferingOldest(1))
+            try await withThrowingTaskGroup(of: Void.self) { group in
+                group.addTask { await readMessages(into: continuation) }
+                group.addTask { try await process(messages) }
+                defer { group.cancelAll() }
+                try await group.next()
             }
         }
-        
-        /// Writes new data to the socket.
-        /// - Parameter data: The data to write.
-        @MainActor public func write(_ data: Data) throws {
-          try fileHandle.write(contentsOf: data)
-          fileHandle.waitForDataInBackgroundAndNotify()
+
+        public func write(_ data: Data) throws {
+            try Task.checkCancellation()
+            try fileHandle.write(contentsOf: data)
         }
-        
-        /// Closes the socket and cleans up resources.
+
+        @MainActor private func readMessages(into continuation: AsyncStream<Data>.Continuation) async {
+            defer { continuation.finish() }
+            let notifications = NotificationCenter.default.notifications(named: .NSFileHandleDataAvailable, object: fileHandle)
+            fileHandle.waitForDataInBackgroundAndNotify()
+            for await _ in notifications {
+                let data = fileHandle.availableData
+                // Close an overflowing connection instead of silently dropping a request.
+                guard !data.isEmpty, case .enqueued = continuation.yield(data) else { return }
+                fileHandle.waitForDataInBackgroundAndNotify()
+            }
+        }
+
         public func close() throws {
-            logger.debug("Session closed.")
-            messagesContinuation.finish()
             try fileHandle.close()
         }
 

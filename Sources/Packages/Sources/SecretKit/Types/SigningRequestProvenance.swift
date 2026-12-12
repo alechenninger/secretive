@@ -10,15 +10,13 @@ public struct SigningRequestProvenance: Hashable, Sendable {
 
     public var date: Date
 
-    public init(root: Process, date: Date = .now) {
+    /// Code directory hash verified using the socket peer's audit token.
+    public let peerCodeHash: Data?
+
+    public init(root: Process, date: Date = .now, peerCodeHash: Data? = nil) {
         self.chain = [root]
         self.date = date
-    }
-
-    public var batchID: Int {
-        var hasher = Hasher()
-        chain.map(\.path).hash(into: &hasher)
-        return hasher.finalize()
+        self.peerCodeHash = peerCodeHash
     }
 
 }
@@ -54,6 +52,8 @@ extension SigningRequestProvenance {
         public let path: String
         /// A boolean describing whether or not the process has a valid code signature.
         public let validSignature: Bool
+        public let codeHash: Data?
+        public let startTime: UInt64?
         /// The pid of the process's parent.
         public let parentPID: Int32?
 
@@ -66,7 +66,7 @@ extension SigningRequestProvenance {
         ///   - path: The path the process exists at.
         ///   - validSignature: A boolean describing whether or not the process has a valid code signature.
         ///   - parentPID: The pid of the process's parent.
-        public init(pid: Int32, processName: String, appName: String?, iconURL: URL?, path: String, validSignature: Bool, parentPID: Int32?) {
+        public init(pid: Int32, processName: String, appName: String?, iconURL: URL?, path: String, validSignature: Bool, parentPID: Int32?, codeHash: Data? = nil, startTime: UInt64? = nil) {
             self.pid = pid
             self.processName = processName
             self.appName = appName
@@ -74,6 +74,8 @@ extension SigningRequestProvenance {
             self.path = path
             self.validSignature = validSignature
             self.parentPID = parentPID
+            self.codeHash = codeHash
+            self.startTime = startTime
         }
 
         /// The best user-facing name to display for the process.

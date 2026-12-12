@@ -1,169 +1,401 @@
-import Testing
 import Foundation
 import LocalAuthentication
 import SecretKit
-import SecretAgentKit
-import SSHProtocolKit
+@testable import SecretAgentKit
+import Testing
 
-public struct TestSecret: Secret {
-
-    public let id = UUID()
-    public let name = "Test"
-    public let publicKey = Data()
-    public var attributes: Attributes
-
-}
-
-@MainActor final class TestContext: @preconcurrency AuthenticationContextProtocol, Sendable {
-
+private struct TestSecret: Secret {
     let id = UUID()
-    private var testEvaluationResult: Bool
-
-    private(set) var canceled: Bool
-    private(set) var evaluationResult: Bool? = nil
-
-    let approval: ApprovalMode
-    let secret: AnySecret
-    let laContext: LAContext? = nil
-
-    enum ApprovalMode {
-        case manual
-        case duration(Duration)
-    }
-
-    init(authenticationRequirement: AuthenticationRequirement, testEvaluationResult: Bool, approval: ApprovalMode = .manual) {
-        self.canceled = false
-        self.testEvaluationResult = testEvaluationResult
-        self.secret = AnySecret(TestSecret(attributes: .init(keyType: .ecdsa256, authentication: authenticationRequirement)))
-        self.approval = approval
-    }
-
-    nonisolated func valid(for request: SecretKit.SignatureRequest) -> Bool {
-        true
-    }
-
-    func evaluate(requireBiometrics: Bool) async throws -> Bool {
-        if case let .duration(duration) = approval {
-            try await Task.sleep(for: duration)
-        } else {
-            while true {
-                try await Task.sleep(for: .milliseconds(10))
-                guard !canceled else { return false }
-            }
-        }
-        guard !canceled else { return false }
-        evaluationResult = testEvaluationResult
-        return testEvaluationResult
-    }
-    
-    func cancel() async {
-        assert(!canceled)
-        assert(evaluationResult == nil)
-        canceled = true
-    }
-
-
+    let name = "Test"
+    let publicKey = Data()
+    var attributes = Attributes(keyType: .ecdsa256, authentication: .presenceRequired)
 }
 
 @MainActor @Suite struct AuthenticationHandlerTests {
 
-    let handler = AuthenticationHandler(settingsStore: .init())
+    private let secret = AnySecret(TestSecret())
 
-    @Test func singleImmediatelyRequests() async throws {
-        var calledPresentPending = false
-        handler.setPendingRequestHandler {
-            calledPresentPending = true
-        }
-        let context = TestContext(authenticationRequirement: .presenceRequired, testEvaluationResult: true, approval: .duration(.zero))
-        _ = try await handler.authenticatedContext(for: .init(secret: .init(context.secret), provenance: .test, target: nil), context: context)
-        #expect(context.evaluationResult == true)
-        #expect(!calledPresentPending)
+    private func request(
+        secret: AnySecret? = nil, peerHash: Data? = Data([1]), signerHash: Data = Data([1]),
+        appID: Int32 = 10, appStart: UInt64? = 20, appHash: Data = Data([2]),
+        target: SigningRequestTarget? = .signature(.init(namespace: "git", hashAlgorithm: "sha512", hash: Data())),
+        mayReuse: Bool = true, supportsTimedApprovals: Bool = true
+    ) -> SignatureRequest {
+        let signer = SigningRequestProvenance.Process(pid: 100, processName: "ssh-keygen", appName: nil, iconURL: nil,
+            path: "/usr/bin/ssh-keygen", validSignature: true, parentPID: appID, codeHash: signerHash)
+        var provenance = SigningRequestProvenance(root: signer, peerCodeHash: peerHash)
+        provenance.chain.append(.init(pid: appID, processName: "Code", appName: "Visual Studio Code", iconURL: nil,
+            path: "/Applications/Code", validSignature: true, parentPID: 1, codeHash: appHash, startTime: appStart))
+        return .init(secret: secret ?? self.secret, provenance: provenance, target: target, mayReuseApproval: mayReuse, supportsTimedApprovals: supportsTimedApprovals)
     }
 
-    @Test func sequentialRequestsDoNotBlock() async throws {
-        var calledPresentPending = false
-        handler.setPendingRequestHandler {
-            calledPresentPending = true
-        }
-        let context = TestContext(authenticationRequirement: .presenceRequired, testEvaluationResult: true, approval: .duration(.milliseconds(1)))
-        _ = try await handler.authenticatedContext(for: .init(secret: .init(context.secret), provenance: .test, target: nil), context: context)
-        #expect(context.evaluationResult == true)
-        let second = TestContext(authenticationRequirement: .presenceRequired, testEvaluationResult: true, approval: .duration(.milliseconds(1)))
-        _ = try await handler.authenticatedContext(for: .init(secret: .init(second.secret), provenance: .test, target: nil), context: second)
-        #expect(context.evaluationResult == true)
-        #expect(second.evaluationResult == true)
-        #expect(!calledPresentPending)
+    private func login(user: String = "git", hostKey: Data = Data([3]), verified: Bool = true, host: String = "example.com") -> SigningRequestTarget {
+        .connection(.init(username: user, hasSignature: true, publicKeyAlgorithm: "ecdsa-sha2-nistp256",
+            publicKey: Data([4]), hostKey: hostKey, host: host, hostKeyVerified: verified))
     }
 
-    @Test func secondRetractsAndPresentsBatch() async throws {
-        var calledPresentPending = false
-        handler.setPendingRequestHandler {
-            calledPresentPending = true
-        }
-        let contextA = TestContext(authenticationRequirement: .presenceRequired, testEvaluationResult: true)
-        let contextB = TestContext(authenticationRequirement: .presenceRequired, testEvaluationResult: true)
+    private func enqueue(_ request: SignatureRequest, in handler: AuthenticationHandler) -> Task<AuthenticationContext, any Error> {
         Task {
-            _ = try? await handler.authenticatedContext(for: .init(secret: .init(contextA.secret), provenance: .test, target: nil), context: contextA)
+            try await handler.authenticatedContext(for: request)
         }
-        Task {
-            _ = try? await handler.authenticatedContext(for: .init(secret: .init(contextB.secret), provenance: .test, target: nil), context: contextB)
-        }
-        #expect(contextA.evaluationResult == nil)
-        #expect(contextB.evaluationResult == nil)
-        await Task.yield()
-        #expect(contextA.canceled)
-        #expect(calledPresentPending)
     }
 
-    @Test func authRequiredDoesNotBlockNoAuthRequired() async throws {
-        var calledPresentPending = false
-        handler.setPendingRequestHandler {
-            calledPresentPending = true
-        }
-        let contextA = TestContext(authenticationRequirement: .presenceRequired, testEvaluationResult: true, approval: .manual)
-        let contextB = TestContext(authenticationRequirement: .notRequiredWhileUnlocked, testEvaluationResult: true)
-        var unauthenticatedResult = false
-        Task {
-            Task {
-                _ = try? await handler.authenticatedContext(for: .init(secret: .init(contextB.secret), provenance: .test, target: nil), context: contextB)
-                unauthenticatedResult = true
+    private func waitForRequest(_ request: SignatureRequest, in handler: AuthenticationHandler) async throws {
+        try await waitUntil { handler.requestGroups.joined().contains(request) }
+    }
+
+    @Test func disconnectRemovesOnlyThatClientsPendingRequest() async throws {
+        var descriptors = [Int32](repeating: -1, count: 2)
+        let status = socketpair(AF_UNIX, SOCK_STREAM, 0, &descriptors)
+        try #require(status == 0)
+        let client = FileHandle(fileDescriptor: descriptors[0], closeOnDealloc: true)
+        let session = SocketController.Session(fileHandle: FileHandle(fileDescriptor: descriptors[1], closeOnDealloc: true))
+        defer { try? session.close() }
+        let handler = AuthenticationHandler { _, _ in true }
+        handler.setPendingRequestHandler { _ in }
+        handler.toggleReview()
+        let first = request()
+        let second = request()
+        let serving = Task {
+            try await session.serve { messages in
+                for await _ in messages {
+                    _ = try await handler.authenticatedContext(for: first)
+                    Issue.record("A disconnected client received an approval")
+                }
             }
-            _ = try? await handler.authenticatedContext(for: .init(secret: .init(contextA.secret), provenance: .test, target: nil), context: contextA)
         }
-        try await Task.sleep(for: .milliseconds(10))
-        #expect(contextA.evaluationResult == nil)
-        #expect(unauthenticatedResult)
-        #expect(!contextA.canceled)
-        #expect(!contextB.canceled)
-        #expect(!calledPresentPending)
+        defer { serving.cancel() }
+        try client.write(contentsOf: Data([1]))
+        try await waitForRequest(first, in: handler)
+        let live = enqueue(second, in: handler)
+        try await waitForRequest(second, in: handler)
+        try client.close()
+        try await waitUntil { handler.requestGroups == [[second]] }
+        await #expect(throws: CancellationError.self) {
+            try await handler.approveRequests([first], duration: .threeHours)
+        }
+        #expect(handler.activeApprovals.isEmpty)
+        try await handler.approveRequests([second], duration: .threeHours)
+        #expect(try await live.value.valid(for: second))
+        try await serving.value
     }
 
-    @Test func batchDoesNotBlockNoAuthRequired() async throws {
-        var calledPresentPending = false
-        handler.setPendingRequestHandler {
-            calledPresentPending = true
-        }
-        let contextA = TestContext(authenticationRequirement: .presenceRequired, testEvaluationResult: true)
-        let contextB = TestContext(authenticationRequirement: .presenceRequired, testEvaluationResult: true)
-        let contextC = TestContext(authenticationRequirement: .notRequiredWhileUnlocked, testEvaluationResult: true)
-        Task {
-            _ = try? await handler.authenticatedContext(for: .init(secret: .init(contextA.secret), provenance: .test, target: nil), context: contextA)
-        }
-        Task {
-            _ = try? await handler.authenticatedContext(for: .init(secret: .init(contextB.secret), provenance: .test, target: nil), context: contextB)
-        }
-        #expect(contextA.evaluationResult == nil)
-        #expect(contextB.evaluationResult == nil)
-        await Task.yield()
-        #expect(contextA.canceled)
-        #expect(calledPresentPending)
-        _ = try? await handler.authenticatedContext(for: .init(secret: .init(contextC.secret), provenance: .test, target: nil), context: contextA)
-        #expect(contextA.evaluationResult == nil)
-        #expect(contextB.evaluationResult == nil)
+    @Test func allowOnceResolvesTheReviewedRequests() async throws {
+        var presentations = 0
+        let handler = AuthenticationHandler(evaluate: { _, _ in true })
+        handler.setPendingRequestHandler { _ in presentations += 1 }
+        handler.toggleReview()
+        let first = request()
+        let second = request()
+        let firstTask = enqueue(first, in: handler)
+        let secondTask = enqueue(second, in: handler)
+        try await waitForRequest(first, in: handler)
+        try await waitForRequest(second, in: handler)
+        #expect(presentations == 1)
+        #expect(handler.requestGroups.count == 1)
+
+        try await handler.approveRequests([first, second])
+        let context = try await firstTask.value
+        let secondContext = try await secondTask.value
+        #expect(context.valid(for: first))
+        #expect(secondContext.valid(for: second))
+        #expect(!context.valid(for: request()))
+        let firstUse = try #require(handler.recordSignature(using: context))
+        let secondUse = try #require(handler.recordSignature(using: secondContext))
+        #expect(firstUse.id == secondUse.id)
+        #expect(firstUse.count == 1 && !firstUse.isRepeat)
+        #expect(secondUse.count == 2 && secondUse.isRepeat)
+        #expect(handler.activeApprovals.isEmpty)
+        #expect(!handler.hasPendingRequests)
     }
 
-    @Test func batching() async throws {
-
+    @Test func interactiveStoreAllowsBatchesButCannotReuseTimedApproval() async throws {
+        let handler = AuthenticationHandler { _, _ in true }
+        handler.setPendingRequestHandler { _ in }
+        handler.toggleReview()
+        let first = request(supportsTimedApprovals: false)
+        let second = request(supportsTimedApprovals: false)
+        let one = enqueue(first, in: handler)
+        let two = enqueue(second, in: handler)
+        try await waitForRequest(first, in: handler)
+        try await waitForRequest(second, in: handler)
+        #expect(handler.requestGroups.count == 1)
+        #expect(first.matchingScope?.supportsTimedApprovals == false)
+        await #expect(throws: CancellationError.self) {
+            try await handler.approveRequests([first], duration: .threeHours)
+        }
+        try await handler.approveRequests([first, second])
+        let context = try await one.value
+        #expect(context.laContext?.interactionNotAllowed == false)
+        #expect(try await two.value.valid(for: second))
+        #expect(handler.activeApprovals.isEmpty)
     }
 
+    @Test func oneTimedApprovalResolvesTheQueueAndLaterMatchingRequests() async throws {
+        var evaluations = 0
+        let handler = AuthenticationHandler { _, _ in
+            evaluations += 1
+            return true
+        }
+        handler.setPendingRequestHandler { _ in }
+        handler.toggleReview()
+        let first = request(target: login())
+        let second = request(target: login(host: "alias.example.com"))
+        let other = request(target: login(user: "other"))
+        let firstTask = enqueue(first, in: handler)
+        let secondTask = enqueue(second, in: handler)
+        let otherTask = enqueue(other, in: handler)
+        try await waitForRequest(first, in: handler)
+        try await waitForRequest(second, in: handler)
+        try await waitForRequest(other, in: handler)
+
+        try await handler.approveRequests([first], duration: .fiveMinutes)
+        let approval = try #require(handler.activeApprovals.first)
+        #expect(try await firstTask.value.valid(for: first))
+        #expect(try await secondTask.value.valid(for: second))
+        #expect(handler.requestGroups == [[other]])
+        #expect(evaluations == 1)
+
+        let later = request(target: login())
+        #expect(try await enqueue(later, in: handler).value.valid(for: later))
+        #expect(evaluations == 1)
+
+        let context = try await firstTask.value
+        #expect(context.laContext?.interactionNotAllowed == true)
+        let firstUse = try #require(handler.recordSignature(using: context))
+        let secondContext = try await secondTask.value
+        let secondUse = try #require(handler.recordSignature(using: secondContext))
+        #expect(firstUse.id == approval.id)
+        #expect(secondUse.id == firstUse.id)
+        #expect(!firstUse.isRepeat && secondUse.isRepeat)
+        #expect(handler.activeApprovals.first?.signatureCount == 2)
+
+        handler.endApproval(approval.id)
+        #expect(!context.valid(for: later))
+        #expect(handler.activeApprovals.isEmpty)
+        handler.denyRequests([other])
+        await #expect(throws: CancellationError.self) { try await otherTask.value }
+        handler.toggleReview()
+        let newTask = enqueue(later, in: handler)
+        try await waitForRequest(later, in: handler)
+        handler.closeReview(try #require(handler.reviewID))
+        await #expect(throws: CancellationError.self) { try await newTask.value }
+    }
+
+    @Test func scopeRequiresVerifiedCallerAndExactUse() throws {
+        let initial = request()
+        let scope = try #require(initial.matchingScope)
+        #expect(scope.matches(request()))
+        #expect(!scope.matches(request(appStart: 21)))
+        #expect(!scope.matches(request(appStart: nil)))
+        #expect(request(target: .signature(.init(namespace: "file", hashAlgorithm: "sha512", hash: Data()))).matchingScope == nil)
+        #expect(!scope.matches(request(appID: 11)))
+        #expect(!scope.matches(request(appHash: Data([6]))))
+        #expect(!scope.matches(request(peerHash: nil)))
+        #expect(!scope.matches(request(signerHash: Data([8]))))
+        #expect(!scope.matches(request(mayReuse: false)))
+        #expect(!scope.matches(request(supportsTimedApprovals: false)))
+        #expect(!scope.matches(request(target: nil)))
+        #expect(!scope.matches(request(target: login())))
+        #expect(scope.matches(request(target: .signature(.init(namespace: "git", hashAlgorithm: "sha512", hash: Data([8]))))))
+        #expect(!scope.matches(request(target: .signature(.init(namespace: "file", hashAlgorithm: "sha512", hash: Data())))))
+
+        let connection = request(target: login())
+        let host = try #require(connection.matchingScope)
+        #expect(!host.matches(request(target: login(user: "other"))))
+        #expect(request(target: login(user: "\u{feff}git")).matchingScope == nil)
+        #expect(!host.matches(request(target: login(hostKey: Data([7])))))
+        #expect(!host.matches(request(target: login(verified: false))))
+        #expect(!host.matches(request(target: login(), mayReuse: false)))
+
+        let context = AuthenticationContext(secret: secret, requests: [initial])
+        let timed = AuthenticationContext(authenticated: context, scope: scope, until: .now + .seconds(60))
+        #expect(!timed.valid(for: request(secret: AnySecret(TestSecret()))))
+        let expired = AuthenticationContext(authenticated: context, scope: scope, until: .now)
+        #expect(!expired.valid(for: initial))
+    }
+
+    @Test func keyWithoutAuthenticationRemainsImmediate() async throws {
+        let handler = AuthenticationHandler(evaluate: { _, _ in
+            Issue.record("Unexpected authentication")
+            return false
+        })
+        handler.setPendingRequestHandler { _ in Issue.record("Unexpected prompt") }
+        let unrestricted = TestSecret(attributes: .init(keyType: .ecdsa256, authentication: .notRequiredWhileUnlocked))
+        let request = request(secret: AnySecret(unrestricted))
+        #expect(try await enqueue(request, in: handler).value.valid(for: request))
+        #expect(!handler.hasPendingRequests)
+    }
+
+    @Test func failedAuthenticationDoesNotOpenAnApprovalWindow() async throws {
+        let handler = AuthenticationHandler(evaluate: { _, _ in false })
+        handler.setPendingRequestHandler { _ in }
+        handler.toggleReview()
+        let request = request()
+        let waiting = enqueue(request, in: handler)
+        try await waitForRequest(request, in: handler)
+
+        await #expect(throws: CancellationError.self) {
+            try await handler.approveRequests([request], duration: .oneHour)
+        }
+        await #expect(throws: CancellationError.self) { try await waiting.value }
+        #expect(handler.activeApprovals.isEmpty)
+        #expect(!handler.hasPendingRequests)
+    }
+
+    @Test func individualRequestsGoStraightToSystemAuthentication() async throws {
+        var policies: [Bool] = []
+        let handler = AuthenticationHandler { context, biometrics in
+            policies.append(biometrics)
+            #expect(context.laContext?.localizedReason.contains("example.com") == false)
+            return true
+        }
+        handler.setPendingRequestHandler { _ in Issue.record("Unexpected review window") }
+        let first = request(target: login(verified: false))
+        let biometric = TestSecret(attributes: .init(keyType: .ecdsa256, authentication: .biometryCurrent))
+        let second = request(secret: AnySecret(biometric))
+        let single = try await handler.authenticatedContext(for: first)
+        #expect(single.valid(for: first))
+        #expect(handler.recordSignature(using: single) == nil)
+        #expect(try await handler.authenticatedContext(for: second).valid(for: second))
+        #expect(policies == [false, true])
+        #expect(handler.activeApprovals.isEmpty)
+        #expect(!handler.hasPendingRequests)
+    }
+
+    @Test func disabledBatchingSerializesPrompts() async throws {
+        var evaluations = 0
+        var running = false
+        let handler = AuthenticationHandler(reviewThreshold: { nil }) { _, _ in
+            #expect(!running)
+            running = true
+            evaluations += 1
+            await Task.yield()
+            running = false
+            return true
+        }
+        handler.setPendingRequestHandler { _ in Issue.record("Unexpected review window") }
+        let tasks = (0..<4).map { _ in enqueue(request(), in: handler) }
+        for task in tasks { _ = try await task.value }
+        #expect(evaluations == 4)
+        #expect(!handler.hasPendingRequests)
+    }
+
+    @Test func thresholdSupersedesTheDirectPromptWithoutLosingTheRequest() async throws {
+        var finish: CheckedContinuation<Bool, Never>?
+        var presentations = 0
+        var prompts = 0
+        let handler = AuthenticationHandler(reviewThreshold: { 3 }) { _, _ in
+            prompts += 1
+            if prompts == 1 {
+                return await withCheckedContinuation { finish = $0 }
+            }
+            return true
+        }
+        handler.setPendingRequestHandler { _ in presentations += 1 }
+        let first = request()
+        let second = request()
+        let third = request(appID: 11)
+        let one = enqueue(first, in: handler)
+        try await waitForRequest(first, in: handler)
+        try await waitUntil { finish != nil }
+        let two = enqueue(second, in: handler)
+        try await waitForRequest(second, in: handler)
+        #expect(presentations == 0)
+        let three = enqueue(third, in: handler)
+        try await waitForRequest(third, in: handler)
+        #expect(presentations == 1)
+        finish?.resume(returning: true)
+        try await waitUntil { !handler.isAuthenticating }
+        #expect(handler.requestGroups.contains([first, second]))
+        #expect(handler.requestGroups.contains([third]))
+        await #expect(throws: CancellationError.self) {
+            try await handler.approveRequests([first, third])
+        }
+        try await handler.approveRequests([first], duration: .fiveMinutes)
+        #expect(try await one.value.valid(for: first))
+        #expect(try await two.value.valid(for: second))
+        #expect(handler.requestGroups == [[third]])
+        handler.closeReview(try #require(handler.reviewID))
+        await #expect(throws: CancellationError.self) { try await three.value }
+        #expect(prompts == 2)
+    }
+
+    @Test func unverifiedRequestsCanOnlyBeApprovedIndividually() async throws {
+        let handler = AuthenticationHandler { _, _ in true }
+        handler.setPendingRequestHandler { _ in }
+        handler.toggleReview()
+        let first = request(target: login(verified: false))
+        let second = request(target: login(verified: false))
+        let one = enqueue(first, in: handler)
+        let two = enqueue(second, in: handler)
+        try await waitForRequest(second, in: handler)
+        try await waitForRequest(first, in: handler)
+        #expect(handler.requestGroups.count == 2)
+        #expect(!handler.reviewNextRequest)
+        await #expect(throws: CancellationError.self) {
+            try await handler.approveRequests([first], duration: .fiveMinutes)
+        }
+        try await handler.approveRequests([first])
+        #expect(try await one.value.valid(for: first))
+        two.cancel()
+        await #expect(throws: CancellationError.self) { try await two.value }
+        #expect(handler.reviewID == nil)
+        #expect(handler.activeApprovals.isEmpty)
+    }
+
+    @Test func closingAnOldWindowCannotDenyTheNextRequest() async throws {
+        let handler = AuthenticationHandler { _, _ in true }
+        handler.setPendingRequestHandler { _ in }
+        handler.toggleReview()
+        let first = request()
+        let one = enqueue(first, in: handler)
+        try await waitForRequest(first, in: handler)
+        let oldID = try #require(handler.reviewID)
+        handler.closeReview(oldID)
+        await #expect(throws: CancellationError.self) { try await one.value }
+        handler.toggleReview()
+        let second = request()
+        let two = enqueue(second, in: handler)
+        try await waitForRequest(second, in: handler)
+        handler.closeReview(oldID)
+        try await handler.approveRequests([second])
+        #expect(try await two.value.valid(for: second))
+    }
+
+    @Test func closingReviewDuringAuthenticationCannotCreateAnApproval() async throws {
+        var finish: CheckedContinuation<Bool, Never>?
+        let handler = AuthenticationHandler { _, _ in
+            await withCheckedContinuation { finish = $0 }
+        }
+        handler.setPendingRequestHandler { _ in }
+        handler.toggleReview()
+        let first = request()
+        let waiting = enqueue(first, in: handler)
+        try await waitForRequest(first, in: handler)
+        let approval = Task { try await handler.approveRequests([first], duration: .fiveMinutes) }
+        try await waitUntil { finish != nil }
+        handler.closeReview(try #require(handler.reviewID))
+        finish?.resume(returning: true)
+        await #expect(throws: CancellationError.self) { try await approval.value }
+        await #expect(throws: CancellationError.self) { try await waiting.value }
+        #expect(handler.activeApprovals.isEmpty)
+        #expect(!handler.hasPendingRequests)
+    }
+
+    @Test func destinationDescriptionRequiresVerifiedHostKey() throws {
+        #expect(login().approvalDescription.contains("example.com"))
+        #expect(!login(verified: false).approvalDescription.contains("example.com"))
+        let hashed = login(host: "|1|salt|hash")
+        #expect(!hashed.approvalDescription.contains("|1|"))
+        #expect(hashed.approvalDescription.contains("SHA256:"))
+    }
+
+    private func waitUntil(_ condition: () -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(2)
+        while !condition() {
+            try #require(ContinuousClock.now < deadline)
+            try await Task.sleep(for: .milliseconds(1))
+        }
+    }
 }

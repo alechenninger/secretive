@@ -11,6 +11,7 @@ extension Stub {
     public final class Store: SecretStore, @unchecked Sendable {
 
         public let isAvailable = true
+        public let supportsTimedApprovals = true
         public let id = UUID()
         public let name = "Stub"
         public var secrets: [Secret] = []
@@ -76,8 +77,8 @@ extension Stub {
         let requiresAuthentication = false
         let privateKey: Data
 
-        init(keySize: Int, publicKey: Data, privateKey: Data) {
-            self.attributes = Attributes(keyType: .init(algorithm: .ecdsa, size: keySize), authentication: .notRequiredWhileUnlocked, publicKeyAttribution: "ecdsa-\(keySize)@example.com")
+        init(keySize: Int, publicKey: Data, privateKey: Data, authentication: AuthenticationRequirement = .notRequiredWhileUnlocked) {
+            self.attributes = Attributes(keyType: .init(algorithm: .ecdsa, size: keySize), authentication: authentication, publicKeyAttribution: "ecdsa-\(keySize)@example.com")
             self.publicKey = publicKey
             self.privateKey = privateKey
         }

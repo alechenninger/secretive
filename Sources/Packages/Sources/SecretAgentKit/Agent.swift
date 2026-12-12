@@ -17,8 +17,6 @@ public final class Agent: Sendable {
     private let signatureWriter = OpenSSHSignatureWriter()
     private let logger = Logger(subsystem: "com.maxgoedjen.secretive.secretagent", category: "Agent")
 
-    @MainActor private var sessionID: SSHAgent.ProtocolExtension.OpenSSHExtension.SessionBindContext?
-
     /// Initializes an agent with a store list and a witness.
     /// - Parameters:
     ///   - storeList: The `SecretStoreList` to make available.
@@ -40,10 +38,46 @@ public final class Agent: Sendable {
 
 extension Agent {
 
+    /// A destination proof is valid only on the socket on which it was received.
+    @MainActor public final class Connection {
+        enum Binding {
+            case unbound
+            case authentication(SSHAgent.ProtocolExtension.OpenSSHExtension.SessionBindContext)
+            case unavailable
+
+            func verifiedHostKey(for payload: SSHAgent.Request.SignatureRequestContext.SignaturePayload.DecodedPayload.SSHConnectionPayload) -> Data? {
+                guard case .authentication(let proof) = self, proof.sessionID == payload.sessionID,
+                      payload.hostKey.isEmpty || proof.hostKey == payload.hostKey else { return nil }
+                return proof.hostKey
+            }
+        }
+
+        private var binding = Binding.unbound
+        private var hasSigned = false
+
+        public init() {}
+
+        func bind(_ proof: SSHAgent.ProtocolExtension.OpenSSHExtension.SessionBindContext) -> Bool {
+            guard case .unbound = binding, !hasSigned, !proof.forwarding,
+                  !proof.hostKey.isEmpty, !proof.sessionID.isEmpty else {
+                binding = .unavailable
+                return false
+            }
+            binding = .authentication(proof)
+            return true
+        }
+
+        func beginSigning() -> Binding {
+            hasSigned = true
+            return binding
+        }
+    }
+
     public func handle(
         request: SSHAgent.Request,
         provenance: SigningRequestProvenance,
-        hosts: [Data: String]?
+        hosts: [Data: String]?,
+        connection: Connection? = nil
     ) async -> Data {
         logger.debug("Agent received request of type \(request.debugDescription)")
         // Depending on the launch context (such as after macOS update), the agent may need to reload secrets before acting
@@ -56,25 +90,25 @@ extension Agent {
                 response.append(await identities())
                 logger.debug("Agent returned \(SSHAgent.Response.agentIdentitiesAnswer.debugDescription)")
             case .signRequest(let context):
+                let binding = await connection?.beginSigning() ?? .unbound
                 let target: SigningRequestTarget?
+                let mayReuseApproval: Bool
                 switch context.dataToSign.decoded {
                 case .sshConnection(let payload):
+                    let verifiedHostKey = binding.verifiedHostKey(for: payload)
+                    let hostKey = verifiedHostKey ?? payload.hostKey
                     target = .connection(
                         .init(
                             username: payload.username,
                             hasSignature: payload.hasSignature,
                             publicKeyAlgorithm: payload.publicKeyAlgorithm,
                             publicKey: payload.publicKey,
-                            hostKey: payload.hostKey,
-                            host: hosts?[payload.hostKey]
+                            hostKey: hostKey,
+                            host: verifiedHostKey.flatMap { hosts?[$0] },
+                            hostKeyVerified: verifiedHostKey != nil
                         )
                     )
-                    if let boundSession = await sessionID {
-                        guard payload.hostKey == boundSession.hostKey else {
-                            logger.error("Agent received bind request, but host key does not match signature request host key.")
-                            throw BindingFailure()
-                        }
-                    }
+                    mayReuseApproval = verifiedHostKey != nil
                 case .sshSig(let payload):
                     target = .signature(
                         .init(
@@ -83,28 +117,20 @@ extension Agent {
                             hash: payload.hash
                         )
                     )
+                    if case .unbound = binding {
+                        mayReuseApproval = true
+                    } else {
+                        mayReuseApproval = false
+                    }
                 default:
                     target = nil
+                    mayReuseApproval = false
                 }
-                _ = target
                 response.append(SSHAgent.Response.agentSignResponse.data)
-                response.append(try await sign(data: context.dataToSign.raw, keyBlob: context.keyBlob, provenance: provenance, target: target))
+                response.append(try await sign(data: context.dataToSign.raw, keyBlob: context.keyBlob, provenance: provenance, target: target, mayReuseApproval: mayReuseApproval))
                 logger.debug("Agent returned \(SSHAgent.Response.agentSignResponse.debugDescription)")
             case .protocolExtension(.openSSH(.sessionBind(let bind))):
-                // This is disabled until forward enforcement is handled.
-                _ = bind
-                response = try await MainActor.run {
-                    logger.debug("Agent received bind request but not currently supported.")
-                    throw UnhandledRequestError()
-//                    guard sessionID == nil else {
-//                        logger.error("Agent received bind request, but already bound.")
-//                        throw BindingFailure()
-//                    }
-//                    logger.debug("Agent bound")
-//                    sessionID = bind
-//                    return SSHAgent.Response.agentSuccess.data
-                }
-                logger.debug("Agent returned \(SSHAgent.Response.agentSuccess.debugDescription)")
+                response = await connection?.bind(bind) == true ? SSHAgent.Response.agentSuccess.data : SSHAgent.Response.agentFailure.data
             case .unknown(let value):
                 logger.error("Agent received unknown request of type \(value).")
                 throw UnhandledRequestError()
@@ -152,7 +178,7 @@ extension Agent {
     ///   - data: The data to sign.
     ///   - provenance: A ``SecretKit.SigningRequestProvenance`` object describing the origin of the request.
     /// - Returns: An OpenSSH formatted Data payload containing the signed data response.
-    func sign(data: Data, keyBlob: Data, provenance: SigningRequestProvenance, target: SigningRequestTarget?) async throws -> Data {
+    func sign(data: Data, keyBlob: Data, provenance: SigningRequestProvenance, target: SigningRequestTarget?, mayReuseApproval: Bool) async throws -> Data {
         guard let (secret, store) = await secret(matching: keyBlob) else {
             let keyBlobHex = keyBlob.formatted(.hex())
             logger.debug("Agent did not have a key matching \(keyBlobHex)")
@@ -167,12 +193,23 @@ extension Agent {
         }
         logger.debug("Witness did not object")
 
-        let request = SignatureRequest(secret: secret, provenance: provenance, target: target)
-        let newContext = AuthenticationContext(secret: secret, requests: [request])
-        let context = try await authenticationHandler.authenticatedContext(for: request, context: newContext)
-        let result = try await store.sign(data: data, with: secret, for: provenance, target: target, context: context?.laContext)
+        let request = SignatureRequest(
+            secret: secret, provenance: provenance, target: target,
+            mayReuseApproval: mayReuseApproval, supportsTimedApprovals: store.supportsTimedApprovals
+        )
+        let context = try await authenticationHandler.authenticatedContext(for: request)
+        try Task.checkCancellation()
+        guard context.valid(for: request) else { throw CancellationError() }
+        let result: Data
+        do {
+            result = try await store.sign(data: data, with: secret, for: provenance, target: target, context: context.laContext)
+        } catch {
+            await authenticationHandler.discardApproval(for: context)
+            throw error
+        }
         let signedData = signatureWriter.data(secret: secret, signature: result)
-        try await witness?.witness(accessTo: secret, from: store, by: provenance, target: target, offerPersistence: secret.authenticationRequirement.required)
+        let use = await authenticationHandler.recordSignature(using: context)
+        try await witness?.witness(accessTo: secret, from: store, by: provenance, target: target, approvalUse: use)
         logger.debug("Agent signed request")
         return signedData
     }
@@ -208,7 +245,6 @@ extension Agent {
 
     struct NoMatchingKeyError: Error {}
     struct UnhandledRequestError: Error {}
-    struct BindingFailure: Error {}
 
 }
 

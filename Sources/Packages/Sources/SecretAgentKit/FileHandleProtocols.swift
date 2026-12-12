@@ -3,10 +3,20 @@ import Foundation
 extension FileHandle {
 
     public var pidOfConnectedProcess: Int32 {
-        let pidPointer = UnsafeMutableRawPointer.allocate(byteCount: MemoryLayout<Int32>.size, alignment: 1)
+        var pid: Int32 = 0
         var len = socklen_t(MemoryLayout<Int32>.size)
-        unsafe getsockopt(fileDescriptor, SOCK_STREAM, LOCAL_PEERPID, pidPointer, &len)
-        return unsafe pidPointer.load(as: Int32.self)
+        guard unsafe getsockopt(fileDescriptor, SOL_LOCAL, LOCAL_PEERPID, &pid, &len) == 0,
+              len == socklen_t(MemoryLayout<Int32>.size) else { return 0 }
+        return pid
+    }
+
+    var peerAuditToken: Data? {
+        var token = audit_token_t()
+        let size = socklen_t(MemoryLayout<audit_token_t>.size)
+        var length = size
+        guard unsafe getsockopt(fileDescriptor, SOL_LOCAL, LOCAL_PEERTOKEN, &token, &length) == 0,
+              length == size else { return nil }
+        return withUnsafeBytes(of: token) { unsafe Data($0) }
     }
 
 }

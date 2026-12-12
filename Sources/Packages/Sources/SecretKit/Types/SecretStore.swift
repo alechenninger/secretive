@@ -12,6 +12,8 @@ public protocol SecretStore<SecretType>: Identifiable, Sendable {
     var id: UUID { get }
     /// A user-facing name for the store.
     @MainActor var name: String { get }
+    /// Whether the store can sign with a previously authenticated, noninteractive context.
+    var supportsTimedApprovals: Bool { get }
     /// The secrets the store manages.
     @MainActor var secrets: [SecretType] { get }
 
@@ -26,6 +28,10 @@ public protocol SecretStore<SecretType>: Identifiable, Sendable {
     /// Requests that the store reload secrets from any backing store, if neccessary.
     func reloadSecrets() async
 
+}
+
+public extension SecretStore {
+    var supportsTimedApprovals: Bool { false }
 }
 
 /// A SecretStore that the Secretive admin app can modify.

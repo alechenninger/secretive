@@ -21,9 +21,19 @@ If your Mac has a Secure Enclave, it also has support for strong access controls
 
 <img src="/.github/readme/touchid.png" alt="Screenshot of Secretive authenticating with Touch ID" width="400">
 
+### Approving repeated requests
+
+For a single request, authenticate as usual. Before a series of SSH connections or a Git rebase, choose **Review Next Request…** from the menu bar lock. Run your command, then choose **Allow Matching…**, check the details, select a duration, and authenticate. You can also choose **Review Pending Requests…** while a request is waiting.
+
+An approval covers one key, one running app instance, and the same chain of signed executables. SSH logins must also match the username and verified server key, including aliases that share that key. Git signing covers the `git` namespace across repositories, including other terminal tabs with the same caller chain. If Secretive can't verify the required details, you can still approve a request once.
+
+Timed approvals are available for Secure Enclave keys. Smart cards can still approve individual requests or a matching batch once, so the card can ask for its PIN.
+
+The menu bar lock shows active approvals, signature counts, and expiration times. Choose **End Now** to revoke an approval early.
+
 ### Notifications
 
-Secretive also notifies you whenever your keys are accessed, so you're never caught off guard.
+Secretive notifies you when a key is used. Repeated signatures in a single batch or timed approval update a quiet summary in Notification Center.
 
 <img src="/.github/readme/notification.png" alt="Screenshot of Secretive notifying the user" width="600">
 

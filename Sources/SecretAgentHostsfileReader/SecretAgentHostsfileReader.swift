@@ -1,7 +1,6 @@
 import Foundation
 import OSLog
 import XPCWrappers
-import SSHProtocolKit
 
 final class SecretAgentHostsfileReader: NSObject, XPCProtocol {
 
@@ -11,13 +10,10 @@ final class SecretAgentHostsfileReader: NSObject, XPCProtocol {
         logger.log("Parsing hostsfile")
         var result: [Data: String] = [:]
         for try await line in URL(filePath: NSHomeDirectory().appending("/.ssh/known_hosts")).lines {
-            let split = line.split(separator: " ").map(String.init)
-            guard split.count == 3 else { continue }
+            let split = line.split(whereSeparator: \.isWhitespace).map(String.init)
+            guard split.count >= 3, !split[0].hasPrefix("#"), !split[0].hasPrefix("@") else { continue }
             guard let decoded = Data(base64Encoded: split[2]) else { continue }
-            let reader = OpenSSHReader(data: decoded)
-            _ = try reader.readNextChunk()
-            let key = try reader.readNextChunk()
-            result[key] = split[0]
+            result[decoded] = split[0]
         }
         return result
     }

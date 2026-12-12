@@ -34,16 +34,31 @@ struct SecretAgent: App {
 
     private let logger = Logger(subsystem: "com.maxgoedjen.secretive.secretagent", category: "App")
     @SceneBuilder var body: some Scene {
-        MenuBarExtra(isInserted: .constant(false)) {
-            EmptyView()
-        } label: {
-            Image(systemName: "lock")
-                .task {
-                    await notifier.registerPersistenceHandler {
-                        try await authenticationHandler.persistAuthentication(secret: $0, forDuration: $1)
-                    }
+        MenuBarExtra {
+            if authenticationHandler.reviewNextRequest {
+                Button("Cancel Review of Next Request") { authenticationHandler.toggleReview() }
+            } else {
+                Button(authenticationHandler.hasPendingRequests ? "Review Pending Requests…" : "Review Next Request…") {
+                    authenticationHandler.toggleReview()
                 }
+                .disabled(authenticationHandler.reviewID != nil)
+            }
+            ForEach(authenticationHandler.activeApprovals) { approval in
+                Section {
+                    RequestTargetLabel(request: approval.request)
+                    Text("\(approval.signatureCount) signatures · Ends at \(approval.expiresAt.formatted(date: .omitted, time: .shortened))")
+                    Button("End Now") { authenticationHandler.endApproval(approval.id) }
+                } header: {
+                    Text("\(approval.request.secret.name) · \(approval.request.provenance.origin.displayName) (PID \(String(approval.request.provenance.origin.pid)))")
+                }
+            }
+        } label: {
+            Image(systemName: authenticationHandler.activeApprovals.isEmpty ? "lock" : "lock.open")
+                .accessibilityLabel("Secretive approvals")
                 .task {
+                    authenticationHandler.setPendingRequestHandler { id in
+                        openWindow(value: PendingRequestsViewIdentifier(id: id))
+                    }
                     let socketController = SocketController(path: URL.socketPath)
                     let agent = Agent(
                         storeList: storeList,
@@ -53,16 +68,20 @@ struct SecretAgent: App {
                     )
                     for await session in socketController.sessions {
                         Task {
+                            defer { try? session.close() }
                             do {
-                                let inputParser = try await XPCAgentInputParser()
-                                let hosts = try? await XPCHostsfileReader().read()
-                                for await message in session.messages {
-                                    let request = try await inputParser.parse(data: message)
-                                    let agentResponse = await agent.handle(request: request, provenance: session.provenance, hosts: hosts)
-                                    try session.write(agentResponse)
+                                let connection = Agent.Connection()
+                                try await session.serve { messages in
+                                    let inputParser = try await XPCAgentInputParser()
+                                    let hosts = try? await XPCHostsfileReader().read()
+                                    for await message in messages {
+                                        let request = try await inputParser.parse(data: message)
+                                        let response = await agent.handle(request: request, provenance: session.provenance, hosts: hosts, connection: connection)
+                                        try session.write(response)
+                                    }
                                 }
                             } catch {
-                                try? session.close()
+                                logger.debug("Agent session ended with error: \(error)")
                             }
                         }
                     }
@@ -82,12 +101,6 @@ struct SecretAgent: App {
                     }
                 }
                 .task {
-                    authenticationHandler.setPendingRequestHandler { @MainActor in
-                        openWindow(value: PendingRequestsViewIdentifier())
-                    }
-
-                }
-                .task {
                     notifier.prompt()
                     _ = withObservationTracking {
                         updater.update
@@ -101,23 +114,20 @@ struct SecretAgent: App {
                     }
                 }
         }
-        WindowGroup(for: PendingRequestsViewIdentifier.self) { _ in
-            pendingView
+        WindowGroup(for: PendingRequestsViewIdentifier.self) { identifier in
+            if let review = identifier.wrappedValue {
+                PendingRequestsView(authenticationHandler: authenticationHandler, reviewID: review.id)
+            }
         }
         .windowStyle(.hiddenTitleBar)
         .windowResizability(.contentSize)
+        .restorationBehavior(.disabled)
     }
-
-    @ViewBuilder
-    var pendingView: some View {
-        if !authenticationHandler.batchableRequests.isEmpty {
-            PendingRequestsView(authenticationHandler: authenticationHandler)
-        }
-    }
-
 }
 
-struct PendingRequestsViewIdentifier: Codable, Hashable {}
+struct PendingRequestsViewIdentifier: Codable, Hashable {
+    let id: UUID
+}
 
 extension EnvironmentValues {
 

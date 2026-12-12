@@ -5,6 +5,7 @@ import LocalAuthentication
 open class AnySecretStore: SecretStore, @unchecked Sendable {
 
     let base: any SecretStore
+    public let supportsTimedApprovals: Bool
     private let _isAvailable: @MainActor @Sendable () -> Bool
     private let _id: @Sendable () -> UUID
     private let _name: @MainActor @Sendable () -> String
@@ -14,6 +15,7 @@ open class AnySecretStore: SecretStore, @unchecked Sendable {
 
     public init<SecretStoreType>(_ secretStore: SecretStoreType) where SecretStoreType: SecretStore {
         base = secretStore
+        supportsTimedApprovals = secretStore.supportsTimedApprovals
         _isAvailable = { secretStore.isAvailable }
         _name = { secretStore.name }
         _id = { secretStore.id }

@@ -90,6 +90,7 @@ extension SSHAgent {
 
                     public struct SSHConnectionPayload: Sendable, Codable {
 
+                        public let sessionID: Data
                         public let username: String
                         public let hasSignature: Bool
                         public let publicKeyAlgorithm: String
@@ -101,13 +102,15 @@ extension SSHAgent {
                             hasSignature: Bool,
                             publicKeyAlgorithm: String,
                             publicKey: Data,
-                            hostKey: Data
+                            hostKey: Data,
+                            sessionID: Data = Data()
                         ) {
                             self.username = username
                             self.hasSignature = hasSignature
                             self.publicKeyAlgorithm = publicKeyAlgorithm
                             self.publicKey = publicKey
                             self.hostKey = hostKey
+                            self.sessionID = sessionID
                         }
 
                     }

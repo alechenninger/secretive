@@ -7,11 +7,6 @@ public enum SigningRequestTarget: Sendable, Hashable {
     case connection(ConnectionPayload)
     case signature(SignaturePayload)
 
-    public var batchID: Int {
-        hashValue
-    }
-
-
     public struct ConnectionPayload: Sendable, Codable, Hashable {
 
         public let username: String
@@ -20,6 +15,7 @@ public enum SigningRequestTarget: Sendable, Hashable {
         public let publicKey: Data
         public let hostKey: Data
         public let host: String?
+        public let hostKeyVerified: Bool
 
         public init(
             username: String,
@@ -27,14 +23,16 @@ public enum SigningRequestTarget: Sendable, Hashable {
             publicKeyAlgorithm: String,
             publicKey: Data,
             hostKey: Data,
-            host: String?
+            host: String?,
+            hostKeyVerified: Bool = false
         ) {
             self.username = username
             self.hasSignature = hasSignature
             self.publicKeyAlgorithm = publicKeyAlgorithm
             self.publicKey = publicKey
             self.hostKey = hostKey
-            self.host = host
+            self.host = hostKeyVerified && host?.hasPrefix("|") == false ? host : nil
+            self.hostKeyVerified = hostKeyVerified
         }
 
     }

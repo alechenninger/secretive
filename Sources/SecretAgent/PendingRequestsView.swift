@@ -1,225 +1,143 @@
-import SwiftUI
-import SecretKit
-import SecretAgentKit
-import SmartCardSecretKit
-import Common
 import ApplicationServices
+import Common
+import SecretAgentKit
+import SecretKit
 import SettingsKit
+import SwiftUI
 
 struct PendingRequestsView: View {
 
-    private let authenticationHandler: any AuthenticationHandlerProtocol
-    @Environment(\.dismissWindow) var dismiss
-    @Environment(\.settingsStore) var settingsStore
-
-    init(authenticationHandler: some AuthenticationHandlerProtocol) {
-        self.authenticationHandler = authenticationHandler
-    }
+    let authenticationHandler: AuthenticationHandler
+    let reviewID: UUID
+    @Environment(\.dismissWindow) private var dismiss
+    @Environment(\.settingsStore) private var settingsStore
 
     var body: some View {
         ScrollView {
-            Text(.pendingRequestDescription)
-            ForEach(Array(authenticationHandler.batchableRequests.enumerated()), id: \.offset) { group in
-                MultilineInfoView {
-                    if let first = group.element.first {
-                        HStack {
+            VStack(spacing: 16) {
+                ForEach(authenticationHandler.reviewID == reviewID ? authenticationHandler.requestGroups : [], id: \.first?.id) { requests in
+                    if let first = requests.first {
+                        MultilineInfoView {
                             HStack {
                                 if let iconURL = first.provenance.origin.iconURL {
                                     Image(nsImage: .init(byReferencing: iconURL))
                                         .resizable()
                                         .aspectRatio(contentMode: .fit)
-                                        .frame(width: 50)
-                                } else {
-                                    Image(systemName: "app.grid")
-                                        .resizable()
-                                        .aspectRatio(contentMode: .fit)
-                                        .fontWeight(.regular)
-                                        .frame(width: 50)
+                                        .frame(width: 36)
                                 }
                                 VStack(alignment: .leading) {
-                                    Text(first.provenance.origin.displayName)
+                                    Text("\(first.provenance.origin.displayName) (PID \(String(first.provenance.origin.pid)))")
                                         .font(.subheadline)
                                     Text(first.secret.name)
                                         .font(.headline)
-                                    switch first.target {
-                                    case .connection(let payload):
-                                        if let host = payload.host {
-                                            Text(.authContextConnectingToUsernameAndHost(username: payload.username, host: host))
-                                                .font(.caption2)
-                                        } else {
-                                            Text(.authContextConnectingToUnknownHost)
-                                                .font(.caption2)
-                                        }
-                                    case .signature(let payload):
-                                        Text(.authContextSigningForNamespace(namespace: payload.namespace))
-                                            .font(.caption2)
-                                    default:
-                                        EmptyView()
-                                    }
+                                    RequestTargetLabel(request: first)
                                 }
+                                Spacer()
+                                ApprovalButtons(requests: requests, authenticationHandler: authenticationHandler)
                             }
-                            Spacer()
-                            VStack {
-                                Button(.pendingRequestsReviewBatchButton) {
-                                    Task {
-                                        try? await authenticationHandler.requestAuthentication(for: Set(group.element))
-                                        if authenticationHandler.batchableRequests.isEmpty {
-                                            dismiss()
-                                        }
+                        } items: {
+                            if requests.count > 1 {
+                                ForEach(requests) { request in
+                                    HStack {
+                                        Text(request.date, style: .time)
+                                        Spacer()
+                                        ApprovalButtons(requests: [request], authenticationHandler: authenticationHandler)
                                     }
                                 }
-                                .buttonBorderShape(.capsule)
-                                .primaryButton()
                             }
                         }
                     }
-                } items: {
-                    ForEach(Array(group.element.enumerated()), id: \.offset) { pending in
-                        HStack {
-                            Text(pending.element.provenance.date.formatted())
-                            Spacer()
-                            Button(.pendingRequestsReviewSingleButton) {
-                                Task {
-                                    try? await authenticationHandler.requestAuthentication(for: [pending.element])
-                                    if authenticationHandler.batchableRequests.isEmpty {
-                                        dismiss()
-                                    }
-                                }
-                            }
-                            .buttonBorderShape(.capsule)
-                            .normalButton()
-                        }
-                    }
-
                 }
             }
+            .safeAreaPadding(20)
         }
-        .safeAreaPadding(20)
+        .frame(minWidth: 600, minHeight: 120)
+        .onChange(of: authenticationHandler.reviewID, initial: true) { _, current in
+            if current != reviewID { dismiss() }
+        }
         .onAppear {
-            guard settingsStore.showDockItemWithPendingRequestsScreen else { return }
-            var process = ProcessSerialNumber(highLongOfPSN: 0, lowLongOfPSN: UInt32(kCurrentProcess))
-            unsafe TransformProcessType(&process, ProcessApplicationTransformState(kProcessTransformToForegroundApplication))
-            NSApplication.shared.dockTile.display()
-            NSApplication.shared.requestUserAttention(.criticalRequest)
+            if settingsStore.showDockItemWithPendingRequestsScreen {
+                var process = ProcessSerialNumber(highLongOfPSN: 0, lowLongOfPSN: UInt32(kCurrentProcess))
+                unsafe TransformProcessType(&process, ProcessApplicationTransformState(kProcessTransformToForegroundApplication))
+                NSApplication.shared.dockTile.display()
+            }
+            NSApplication.shared.activate()
         }
         .onDisappear {
+            authenticationHandler.closeReview(reviewID)
             guard settingsStore.showDockItemWithPendingRequestsScreen else { return }
             var process = ProcessSerialNumber(highLongOfPSN: 0, lowLongOfPSN: UInt32(kCurrentProcess))
             unsafe TransformProcessType(&process, ProcessApplicationTransformState(kProcessTransformToBackgroundApplication))
         }
     }
-
 }
 
-private struct TestHandler: AuthenticationHandlerProtocol {
+private struct ApprovalButtons: View {
 
-    var batchableRequests: [[SignatureRequest]] = []
+    let requests: [SignatureRequest]
+    let authenticationHandler: AuthenticationHandler
+    @State private var choosingScope = false
+    @State private var duration = ApprovalDuration.fiveMinutes
 
-    func requestAuthentication(for requests: Set<SignatureRequest>) async throws {
-
-    }
-
-    func persistAuthentication<SecretType>(secret: SecretType, forDuration duration: TimeInterval) async throws where SecretType : Secret {
-
-    }
-
-    func setPendingRequestHandler(_ handler: @escaping () async throws -> Void) {
-
-    }
-    
-    func authenticatedContext(for request: SignatureRequest, context: any AuthenticationContextProtocol) async throws -> (any AuthenticationContextProtocol)? {
-        nil
-    }
-
-}
-
-
-    #Preview {
-        if #available(macOS 26.0, *) {
-            ScrollView {
-                MultilineInfoView {
-                    HStack {
-                        HStack {
-                            Image("ghostty")
-                                .resizable()
-                                .aspectRatio(contentMode: .fit)
-                                .frame(width: 50)
-                            VStack(alignment: .leading) {
-                                Text("Ghostty")
-                                    .font(.subheadline)
-                                Text("GitHub")
-                                    .font(.headline)
-                                Text("Authenticating git@github.com")
-                                    .font(.caption2)
-                            }
-                        }
-                        Spacer()
-                        VStack {
-                            Button("Review as Batch") {
-
-                            }
-                            .buttonBorderShape(.capsule)
-                            .buttonStyle(.glassProminent)
-                        }
-                    }
-                } items: {
-                    ForEach(0..<2) { _ in
-                        HStack {
-                            Text("4:05 PM")
-                            Spacer()
-                            Button("Review") {
-
-                            }
-                            .buttonBorderShape(.capsule)
-                            .buttonStyle(.glass)
-                        }
-                    }
-
-                }
-                MultilineInfoView {
-                    HStack {
-                        HStack {
-                            Image("ghostty")
-                                .resizable()
-                                .aspectRatio(contentMode: .fit)
-                                .frame(width: 50)
-                            VStack(alignment: .leading) {
-                                Text("Ghostty")
-                                    .font(.subheadline)
-                                Text("Git Signing")
-                                    .font(.headline)
-                                Text("Git Signature")
-                                    .font(.caption2)
-                            }
-                        }
-                        Spacer()
-                        VStack {
-                            Button("Review as Batch") {
-
-                            }
-                            .buttonBorderShape(.capsule)
-                            .buttonStyle(.glassProminent)
-                        }
-                    }
-                } items: {
-                    ForEach(0..<2) { _ in
-                        HStack {
-                            Text("4:05 PM")
-                            Spacer()
-                            Button("Review") {
-
-                            }
-                            .buttonBorderShape(.capsule)
-                            .buttonStyle(.glass)
-                        }
-                    }
-
-                }
-
+    var body: some View {
+        HStack {
+            Button("Deny") {
+                authenticationHandler.denyRequests(requests)
             }
-            .padding()
-            .formStyle(.grouped)
-            .frame(minHeight: 700)
+            Button(requests.count > 1 ? "Allow Batch Once" : "Allow Once") {
+                Task { try? await authenticationHandler.approveRequests(requests) }
+            }
+            if let first = requests.first, first.matchingScope?.supportsTimedApprovals == true {
+                Button("Allow Matching…") { choosingScope = true }
+                    .popover(isPresented: $choosingScope, arrowEdge: .bottom) {
+                        scopePicker(first)
+                    }
+            }
         }
-
+        .disabled(authenticationHandler.isAuthenticating)
     }
+
+    private func scopePicker(_ request: SignatureRequest) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(request.secret.name).font(.headline)
+            Text("Only this app instance (PID \(String(request.provenance.origin.pid))) and signed process chain")
+            Text(request.provenance.chain.reversed().map(\.displayName).joined(separator: " → "))
+            RequestTargetLabel(request: request)
+            if case .signature = request.target {
+                Text("Includes Git signing across all repositories and terminal tabs with this same process chain.")
+            } else if case .connection(let login) = request.target {
+                if login.host != nil {
+                    Text(login.destinationFingerprint)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                }
+                Text("Includes this username on every host alias that shares this server key.")
+            }
+            Picker("Duration", selection: $duration) {
+                ForEach(ApprovalDuration.allCases, id: \.self) { option in
+                    Text(option.description).tag(option)
+                }
+            }
+            HStack {
+                Spacer()
+                Button("Cancel") { choosingScope = false }
+                Button("Authenticate") {
+                    choosingScope = false
+                    Task { try? await authenticationHandler.approveRequests(requests, duration: duration) }
+                }
+                .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding()
+        .frame(width: 340)
+    }
+}
+
+struct RequestTargetLabel: View {
+
+    let request: SignatureRequest
+
+    var body: some View {
+        Text(request.target?.approvalDescription ?? String(localized: "Unidentified signing request"))
+    }
+}

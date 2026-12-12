@@ -15,6 +15,7 @@ extension SecureEnclave {
         public var isAvailable: Bool {
             CryptoKit.SecureEnclave.isAvailable
         }
+        public let supportsTimedApprovals = true
         public let id = UUID()
         public let name = String(localized: .secureEnclave)
 

@@ -96,6 +96,10 @@ extension SSHAgentInputParser {
         _ = try payloadReader.readNextChunk() // reserved
         let hashAlgorithm = try payloadReader.readNextChunkAsString()
         let hash = try payloadReader.readNextChunk()
+        guard !namespace.isEmpty, payloadReader.done,
+              (hashAlgorithm == "sha256" && hash.count == 32) || (hashAlgorithm == "sha512" && hash.count == 64) else {
+            throw .incorrectFormat
+        }
         return .init(
             namespace: namespace,
             hashAlgorithm: hashAlgorithm,
@@ -105,27 +109,26 @@ extension SSHAgentInputParser {
 
     func sshConnectionPayload(from data: Data) throws(OpenSSHReaderError) -> SSHAgent.Request.SignatureRequestContext.SignaturePayload.DecodedPayload.SSHConnectionPayload {
         let payloadReader = OpenSSHReader(data: data)
-        _ = try payloadReader.readNextChunk()
+        let sessionID = try payloadReader.readNextChunk()
         let magic = try payloadReader.readNextBytes(as: UInt8.self, convertEndianness: false)
-        guard magic == Constants.userAuthMagic else { throw .incorrectFormat }
-        let username = try payloadReader.readNextChunkAsString()
-        _ = try payloadReader.readNextChunkAsString() // "ssh-connection"
-        _ = try payloadReader.readNextChunkAsString() // "publickey-hostbound-v00@openssh.com"
-        let hasSignature = try payloadReader.readNextByteAsBool()
+        guard !sessionID.isEmpty, magic == Constants.userAuthMagic,
+              let username = try String(validating: payloadReader.readNextChunk(), as: UTF8.self), !username.isEmpty,
+              try payloadReader.readNextChunkAsString() == "ssh-connection" else { throw .incorrectFormat }
+        let method = try payloadReader.readNextChunkAsString()
+        guard method == "publickey" || method == "publickey-hostbound-v00@openssh.com",
+              try payloadReader.readNextBytes(as: UInt8.self) == 1 else { throw .incorrectFormat }
         let algorithm = try payloadReader.readNextChunkAsString()
-        let publicKeyReader = try payloadReader.readNextChunkAsSubReader()
-        _ = try publicKeyReader.readNextChunk()
-        _ = try publicKeyReader.readNextChunk()
-        let publicKey = try publicKeyReader.readNextChunk()
-        let hostKeyReader = try payloadReader.readNextChunkAsSubReader()
-        _ = try hostKeyReader.readNextChunk()
-        let hostKey = try hostKeyReader.readNextChunk()
+        let publicKey = try payloadReader.readNextChunk()
+        let hostKey = method == "publickey" ? Data() : try payloadReader.readNextChunk()
+        guard !publicKey.isEmpty, payloadReader.done,
+              method == "publickey" || !hostKey.isEmpty else { throw .incorrectFormat }
         return .init(
             username: username,
-            hasSignature: hasSignature,
+            hasSignature: true,
             publicKeyAlgorithm: algorithm,
             publicKey: publicKey,
             hostKey: hostKey,
+            sessionID: sessionID
         )
     }
 
@@ -143,60 +146,7 @@ extension SSHAgentInputParser {
                 switch name {
                 case SSHAgent.ProtocolExtension.OpenSSHExtension.sessionBind(.empty).name:
                     do {
-                        let hostkeyBlob = try reader.readNextChunkAsSubReader()
-                        let hostKeyType = try hostkeyBlob.readNextChunkAsString()
-                        let hostKeyData = try hostkeyBlob.readNextChunk()
-                        let sessionID = try reader.readNextChunk()
-                        let signatureBlob = try reader.readNextChunkAsSubReader()
-                        _ = try signatureBlob.readNextChunk() // key type again
-                        let signature = try signatureBlob.readNextChunk()
-                        let forwarding = try reader.readNextByteAsBool()
-                        switch hostKeyType {
-                        case "ssh-ed25519":
-                            let hostKey = try CryptoKit.Curve25519.Signing.PublicKey(rawRepresentation: hostKeyData)
-                            guard hostKey.isValidSignature(signature, for: sessionID) else {
-                                throw AgentParsingError.incorrectSignature
-                            }
-                        case "ecdsa-sha2-nistp256":
-                            let hostKey = try CryptoKit.P256.Signing.PublicKey(rawRepresentation: hostKeyData)
-                            guard hostKey.isValidSignature(try .init(rawRepresentation: signature), for: sessionID) else {
-                                throw AgentParsingError.incorrectSignature
-                            }
-                        case "ecdsa-sha2-nistp384":
-                            let hostKey = try CryptoKit.P384.Signing.PublicKey(rawRepresentation: hostKeyData)
-                            guard hostKey.isValidSignature(try .init(rawRepresentation: signature), for: sessionID) else {
-                                throw AgentParsingError.incorrectSignature
-                            }
-                        case "ssh-mldsa-65":
-                            if #available(macOS 26.0, *) {
-                                let hostKey = try CryptoKit.MLDSA65.PublicKey(rawRepresentation: hostKeyData)
-                                guard hostKey.isValidSignature(signature, for: sessionID) else {
-                                    throw AgentParsingError.incorrectSignature
-                                }
-                            } else {
-                                throw AgentParsingError.unhandledRequest
-                            }
-                        case "ssh-mldsa-87":
-                            if #available(macOS 26.0, *) {
-                                let hostKey = try CryptoKit.MLDSA65.PublicKey(rawRepresentation: hostKeyData)
-                                guard hostKey.isValidSignature(signature, for: sessionID) else {
-                                    throw AgentParsingError.incorrectSignature
-                                }
-                            } else {
-                                throw AgentParsingError.unhandledRequest
-                            }
-                        case "ssh-rsa":
-                            throw AgentParsingError.unhandledRequest
-                        default:
-                            throw AgentParsingError.unhandledRequest
-                        }
-                        let context = SSHAgent.ProtocolExtension.OpenSSHExtension.SessionBindContext(
-                            hostKey: hostKeyData,
-                            sessionID: sessionID,
-                            signature: signature,
-                            forwarding: forwarding
-                        )
-                        return .openSSH(.sessionBind(context))
+                        return .openSSH(.sessionBind(try sessionBinding(from: reader)))
                     } catch {
                         return .openSSH(.sessionBind(.empty))
                     }
@@ -214,6 +164,59 @@ extension SSHAgentInputParser {
         } catch {
             throw .unknownRequest
         }
+    }
+
+    private func sessionBinding(from reader: OpenSSHReader) throws -> SSHAgent.ProtocolExtension.OpenSSHExtension.SessionBindContext {
+        let hostKey = try reader.readNextChunk()
+        let sessionID = try reader.readNextChunk()
+        let signatureReader = try reader.readNextChunkAsSubReader()
+        let forwarding = try reader.readNextBytes(as: UInt8.self)
+        let keyReader = OpenSSHReader(data: hostKey)
+        let algorithm = try keyReader.readNextChunkAsString()
+        let signatureAlgorithm = try signatureReader.readNextChunkAsString()
+        let signature = try signatureReader.readNextChunk()
+        guard forwarding <= 1, reader.done, !sessionID.isEmpty, signatureReader.done,
+              signatureAlgorithm == algorithm else { throw AgentParsingError.invalidData }
+
+        let verified: Bool
+        switch algorithm {
+        case "ssh-ed25519":
+            let key = try Curve25519.Signing.PublicKey(rawRepresentation: keyReader.readNextChunk())
+            verified = key.isValidSignature(signature, for: sessionID)
+        case "ecdsa-sha2-nistp256":
+            let key = try P256.Signing.PublicKey(x963Representation: readCurve("nistp256", from: keyReader))
+            verified = try key.isValidSignature(.init(rawRepresentation: ecdsaSignature(signature, width: 32)), for: sessionID)
+        case "ecdsa-sha2-nistp384":
+            let key = try P384.Signing.PublicKey(x963Representation: readCurve("nistp384", from: keyReader))
+            verified = try key.isValidSignature(.init(rawRepresentation: ecdsaSignature(signature, width: 48)), for: sessionID)
+        case "ecdsa-sha2-nistp521":
+            let key = try P521.Signing.PublicKey(x963Representation: readCurve("nistp521", from: keyReader))
+            verified = try key.isValidSignature(.init(rawRepresentation: ecdsaSignature(signature, width: 66)), for: sessionID)
+        default:
+            throw AgentParsingError.unhandledRequest
+        }
+        guard keyReader.done, verified else { throw AgentParsingError.incorrectSignature }
+        return .init(hostKey: hostKey, sessionID: sessionID, signature: signature, forwarding: forwarding == 1)
+    }
+
+    private func readCurve(_ expected: String, from reader: OpenSSHReader) throws -> Data {
+        guard try reader.readNextChunkAsString() == expected else { throw AgentParsingError.invalidData }
+        return try reader.readNextChunk()
+    }
+
+    private func ecdsaSignature(_ signature: Data, width: Int) throws -> Data {
+        let reader = OpenSSHReader(data: signature)
+        func readInteger() throws -> Data {
+            let encoded = try reader.readNextChunk()
+            let magnitude = encoded.drop(while: { $0 == 0 })
+            guard let first = encoded.first, first < 128, !magnitude.isEmpty, magnitude.count <= width else {
+                throw AgentParsingError.invalidData
+            }
+            return Data(repeating: 0, count: width - magnitude.count) + magnitude
+        }
+        let raw = try readInteger() + readInteger()
+        guard reader.done else { throw AgentParsingError.invalidData }
+        return raw
     }
 
     func certificatePublicKeyBlob(from hash: Data) -> Data? {
