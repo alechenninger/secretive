@@ -48,6 +48,9 @@ if [[ "$base" == local.secretive.test ]]; then
     trap '"$exe" cleanup' EXIT
     "$exe" "$1" create
     "$exe" "$1" verify
+    if [[ "$1" == --test ]]; then
+        "$exe" check-review
+    fi
     /usr/bin/python3 Local/sign.py "$exe"
 elif [[ ${1:-} == --install ]]; then
     dest="$HOME/Applications/Secretive Local.app"

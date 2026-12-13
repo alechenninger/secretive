@@ -3,6 +3,7 @@ import Common
 import SecretAgentKit
 import SecretKit
 import SettingsKit
+import SSHProtocolKit
 import SwiftUI
 
 struct PendingRequestsView: View {
@@ -58,6 +59,9 @@ struct PendingRequestsView: View {
             .safeAreaPadding(20)
         }
         .frame(minWidth: 660, minHeight: 230)
+        .background {
+            ReviewWindowFocus { authenticationHandler.reviewID == reviewID }
+        }
         .onChange(of: authenticationHandler.reviewID, initial: true) { _, current in
             if current != reviewID { dismiss() }
         }
@@ -69,7 +73,6 @@ struct PendingRequestsView: View {
                 NSApplication.shared.dockTile.display()
             }
             #endif
-            NSApplication.shared.activate()
         }
         .onDisappear {
             authenticationHandler.closeReview(reviewID)
@@ -78,6 +81,36 @@ struct PendingRequestsView: View {
             var process = ProcessSerialNumber(highLongOfPSN: 0, lowLongOfPSN: UInt32(kCurrentProcess))
             unsafe TransformProcessType(&process, ProcessApplicationTransformState(kProcessTransformToBackgroundApplication))
             #endif
+        }
+    }
+}
+
+/// SwiftUI may call onAppear before the review has a window. Bring forward
+/// just this window once, after attachment, even if another app was active.
+private struct ReviewWindowFocus: NSViewRepresentable {
+    let isCurrent: () -> Bool
+
+    func makeNSView(context: Context) -> FocusView {
+        let view = FocusView()
+        view.isCurrent = isCurrent
+        return view
+    }
+
+    func updateNSView(_ nsView: FocusView, context: Context) {}
+
+    final class FocusView: NSView {
+        var isCurrent: (() -> Bool)?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            Task { @MainActor [weak self] in
+                guard let self, self.isCurrent?() == true, let window = unsafe self.window else { return }
+                self.isCurrent = nil
+                window.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary, .canJoinAllApplications]
+                NSApp.activate()
+                window.makeKeyAndOrderFront(nil)
+                if !NSApp.isActive { window.orderFrontRegardless() }
+            }
         }
     }
 }
@@ -120,34 +153,18 @@ private struct ScopePicker: View {
 
     var body: some View {
         let request = requests[0]
+        let pendingCount = authenticationHandler.requestGroups.joined().count(where: scope.matches)
         VStack(alignment: .leading, spacing: 12) {
-            Text(request.secret.name).font(.headline)
-            RequestTargetLabel(request: request)
-            if case .signature = request.target {
-                Text("Includes Git signing across repositories within the selected scope.")
-            } else if case .connection(let login) = request.target {
-                if login.host != nil {
-                    Text(login.destinationFingerprint)
-                        .font(.caption.monospaced())
-                        .foregroundStyle(.secondary)
-                }
-                Text("Includes this username on every host alias that shares this server key.")
-            }
+            Text("Allow matching requests").font(.headline)
+            fixedRequirements(for: request)
             Divider()
-            Text(request.provenance.chain.reversed().map(\.displayName).joined(separator: " → "))
-                .font(.callout)
-                .foregroundStyle(.secondary)
-            Picker("Scope", selection: $scope) {
+            Picker("Caller", selection: $scope) {
                 ForEach(request.timedScopes, id: \.self) { option in
                     Text(option.description).tag(option)
                         .disabled(!requests.allSatisfy(option.matches))
                 }
             }
-            if scope.isOrigin {
-                Text("Allow the same signed process chain anywhere in this running app, including other tabs.")
-            } else {
-                Text("Require this specific process in the same signed chain and running app.")
-            }
+            callerDetails
             if requests.count > 1 {
                 Text("Choose a request individually to limit approval to a process that isn’t shared by the batch.")
                     .font(.callout)
@@ -158,9 +175,14 @@ private struct ScopePicker: View {
                     Text(option.description).tag(option)
                 }
             }
+            if pendingCount > 1 {
+                Text("This approves all \(pendingCount) matching pending requests.")
+                    .font(.callout)
+            }
             HStack {
                 Spacer()
                 Button("Cancel") { isPresented = false }
+                    .keyboardShortcut(.cancelAction)
                 Button("Authenticate") {
                     let selectedScope = scope
                     let selectedDuration = duration
@@ -170,11 +192,56 @@ private struct ScopePicker: View {
                     }
                 }
                 .disabled(!requests.allSatisfy(scope.matches))
-                .keyboardShortcut(.defaultAction)
             }
         }
         .padding()
-        .frame(width: 390)
+        .frame(width: 440)
+    }
+
+    @ViewBuilder private func fixedRequirements(for request: SignatureRequest) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            LabeledContent("Key", value: request.secret.name)
+            Text(OpenSSHPublicKeyWriter().openSSHSHA256Fingerprint(secret: request.secret))
+                .font(.caption.monospaced())
+                .foregroundStyle(.secondary)
+            switch request.target {
+            case .connection(let login):
+                LabeledContent("Signing purpose") { Text("SSH login") }
+                LabeledContent("Destination") {
+                    if let host = login.host {
+                        Text("\(login.username)@\(host)")
+                    } else {
+                        Text("\(login.username) on the server below")
+                    }
+                }
+                Text(login.destinationFingerprint)
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.secondary)
+                Text("Only this username and verified server key, including aliases.")
+                    .font(.callout)
+            case .signature(let signature):
+                LabeledContent("Signing purpose") { Text("Git signing (namespace “\(signature.namespace)”)") }
+                Text("Covers commits and tags across repositories.")
+                    .font(.callout)
+            case nil:
+                EmptyView()
+            }
+            LabeledContent("Verified chain", value: request.provenance.chain.reversed().map(\.displayName).joined(separator: " → "))
+                .help(request.provenance.chain.reversed().map(\.path).joined(separator: "\n"))
+        }
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    @ViewBuilder private var callerDetails: some View {
+        switch scope.caller {
+        case .app:
+            Text("Only this running app instance, including other tabs with the same verified chain.")
+        case .process:
+            Text("Only this process in the same running app and verified chain.")
+        case .verifiedChain:
+            Label("Includes all current and future instances of \(scope.name) until expiry. Every executable path and code signature must match.", systemImage: "exclamationmark.triangle")
+                .fixedSize(horizontal: false, vertical: true)
+        }
     }
 }
 

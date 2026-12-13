@@ -82,18 +82,26 @@ public struct MatchingApprovalScope: Hashable, Sendable {
         case gitSignature
     }
 
-    private let secret: AnySecret
-    private let chain: [Executable]
-    private let instance: Instance
-    private let kind: RequestKind
+    /// Everything a new app instance must independently verify before it
+    /// can share an approval. Only the originating PID and start time vary.
+    private struct VerifiedUse: Hashable, Sendable {
+        let secret: AnySecret
+        let chain: [Executable]
+        let kind: RequestKind
+        let supportsTimedApprovals: Bool
+    }
 
-    public let supportsTimedApprovals: Bool
+    private let use: VerifiedUse
+    private let instance: Instance
+
+    public var supportsTimedApprovals: Bool { use.supportsTimedApprovals }
 
     fileprivate init(
         secret: AnySecret, provenance: SigningRequestProvenance, target: SigningRequestTarget?,
         mayReuseApproval: Bool, supportsTimedApprovals: Bool
     ) throws(ApprovalRestriction) {
         guard secret.authenticationRequirement.required else { throw .authenticationNotRequired }
+        let kind: RequestKind
         switch target {
         case .connection(let target):
             guard target.hostKeyVerified, !target.hostKey.isEmpty else { throw .unverifiedHost }
@@ -121,14 +129,16 @@ public struct MatchingApprovalScope: Hashable, Sendable {
             throw .unknownOrigin
         }
 
-        self.secret = secret
-        self.supportsTimedApprovals = supportsTimedApprovals
+        use = VerifiedUse(secret: secret, chain: chain, kind: kind, supportsTimedApprovals: supportsTimedApprovals)
         instance = Instance(pid: origin.pid, startTime: startTime)
-        self.chain = chain
     }
 
     public func matches(_ request: SignatureRequest) -> Bool {
         self == request.matchingScope
+    }
+
+    public func matchesAcrossInstances(_ request: SignatureRequest) -> Bool {
+        supportsTimedApprovals && use == request.matchingScope?.use
     }
 
     /// launchd can run a bundled app without registering it with AppKit.

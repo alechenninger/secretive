@@ -12,7 +12,7 @@ Local/build.sh --install
 open "$HOME/Applications/Secretive Local.app"
 ```
 
-The test builds a separate sandboxed app with disposable Keychain records. It checks the install location from inside the sandbox, P-384 signing after relaunch, refusal of silent signing on a user-presence key, settings, certificates, the XPC parser, and OpenSSH signing in the Git namespace. It also verifies an SSH client and a signed shell outside the sandbox. It does not prompt for a fingerprint. `--test-locked` checks the user-presence restriction directly on a disposable P-384 token because the production store needs an unlocked Mac to create a protected key. Run `Local/build.sh` without arguments to build without installing.
+The test builds a separate sandboxed app with disposable Keychain records. It checks the install location from inside the sandbox, P-384 signing after relaunch, refusal of silent signing on a user-presence key, settings, certificates, the XPC parser, and OpenSSH signing in the Git namespace. It also verifies an SSH client and a signed shell outside the sandbox. It briefly opens a review window, checks keyboard focus, and denies the disposable request without asking for a fingerprint. `--test-locked` skips the window check and tests the user-presence restriction directly on a disposable P-384 token because the production store needs an unlocked Mac to create a protected key. Run `Local/build.sh` without arguments to build without installing.
 
 Keep the app in `~/Applications/Secretive Local.app`. The sandboxed parsers have a read-only exception for the host executable at the build and install paths so they can check its signature. Moving or renaming the app can break those connections.
 
@@ -37,12 +37,14 @@ The menu bar lock and SSH agent run inside the app. Closing the window keeps the
      -c user.signingkey="$pub" commit-tree -S 'HEAD^{tree}' -m 'Local signing test'
    ```
 
-4. Choose **Review Next Request…** from the menu bar lock and repeat a command. In **Allow Matching…**, choose your shell under **Scope**, select a duration, and authenticate. Repeat the command in that shell and then in another tab. Only the original shell should reuse the approval. If **Allow Matching…** is disabled, check the reason in the review window. Choose **End Now** and verify that the next signature requests approval again. Test after signing out or restarting before relying on automatic launch.
+4. Choose **Review Next Request…** from the menu bar lock and repeat a command. In **Allow Matching…**, choose your shell under **Caller**, select a duration, and authenticate. Repeat the command in that shell and then in another tab. Only the original shell should reuse the approval. If **Allow Matching…** is disabled, check the reason in the review window. Choose **End Now** and verify that the next signature requests approval again. Test after signing out or restarting before relying on automatic launch.
 5. Update any SSH `IdentityAgent` directives, shell `SSH_AUTH_SOCK` exports, Git signing wrappers and `user.signingkey`. Keep your old settings for rollback. To retire the Homebrew installation, disable its agent in the original app, quit it and run `brew uninstall --cask secretive`. Avoid `--zap` if you want to retain the old containers.
 
 ## Storage and updates
 
 The local build has a separate bundle identifier, `local.secretive.Host`. The management window and agent share one process so both can use the same login Keychain access controls. The login Keychain stores wrapped Secure Enclave tokens, settings and certificates as generic passwords. The Secure Enclave enforces the key’s authentication policy. The login Keychain’s access controls differ from the standard build’s provisioned Keychain group. Never give all applications access to these records.
+
+**Always Allow** in a Keychain prompt lets this build read that particular item again. Signing still follows the key’s authentication policy. Timed approvals live in memory and end when Secretive Local quits, including approvals that cover multiple launches of the calling app.
 
 P-384 restoration relies on the undocumented `toid` attribute. A future macOS release could break it. The app checks that the restored key is a Secure Enclave key and passes along the authentication context used by the approval handler. There is no software key fallback. The local edition cannot import keys from the prebuilt app, and the wrapped tokens do not transfer to another Mac.
 

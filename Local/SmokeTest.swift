@@ -1,5 +1,6 @@
 // Compiled only in the disposable, separately identified local test app.
 import Foundation
+import SwiftUI
 import CryptoKit
 import LocalAuthentication
 import SecretKit
@@ -29,6 +30,8 @@ enum SmokeTest {
         var policies: [AuthenticationRequirement] = [.notRequiredAfterFirstUnlock]
         if !CommandLine.arguments.contains("--test-locked") { policies.append(.presenceRequired) }
         switch CommandLine.arguments.last {
+        case "check-review":
+            verifyReviewWindow(store: store, settings: settings, certificates: certificates)
         case "create":
             precondition(store.secrets.isEmpty)
             for policy in policies {
@@ -105,6 +108,52 @@ enum SmokeTest {
         default:
             fatalError("Missing smoke test step")
         }
+    }
+
+    /// Exercise the real review view behind another window, then deny the
+    /// disposable request without attempting user authentication.
+    @MainActor private static func verifyReviewWindow(
+        store: SecureEnclaveSecretKit.SecureEnclave.Store, settings: SettingsStore, certificates: CertificateStore
+    ) {
+        let app = NSApplication.shared
+        let handler = AuthenticationHandler(settingsStore: settings)
+        let stores = SecretStoreList()
+        stores.add(store: store)
+        let agent = Agent(storeList: stores, certificateStore: certificates, authenticationHandler: handler)
+        let key = store.secrets.first { $0.authenticationRequirement == .presenceRequired }!
+        let request = SSHAgent.Request.signRequest(.init(
+            keyBlob: OpenSSHPublicKeyWriter().data(secret: key),
+            dataToSign: .init(raw: Data(), decoded: nil)
+        ))
+        let origin = SigningRequestProvenance(root: .init(pid: getpid(), processName: "SmokeTest",
+            appName: nil, iconURL: nil, path: "", validSignature: false, parentPID: nil))
+        let other = NSWindow(contentRect: .init(x: 100, y: 100, width: 200, height: 100),
+                             styleMask: [.titled], backing: .buffered, defer: false)
+        let review = NSWindow(contentRect: .init(x: 100, y: 100, width: 680, height: 270),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        handler.setPendingRequestHandler { id in
+            other.makeKeyAndOrderFront(nil)
+            review.orderBack(nil)
+            review.contentView = NSHostingView(rootView: PendingRequestsView(authenticationHandler: handler, reviewID: id))
+        }
+        handler.toggleReview()
+        Task {
+            _ = await agent.handle(request: request, provenance: origin, hosts: nil)
+            guard review.isKeyWindow, review.defaultButtonCell == nil else { exit(1) }
+            print("Verified review window focus without a default approval button")
+            exit(0)
+        }
+        _ = NotificationCenter.default.addObserver(forName: NSWindow.didBecomeKeyNotification, object: review, queue: .main) { _ in
+            MainActor.assumeIsolated {
+                guard let id = handler.reviewID, app.isActive, review.isVisible else { return }
+                handler.closeReview(id)
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5) {
+            print("Review did not receive keyboard focus", app.isActive, review.isVisible, review.isKeyWindow, handler.hasPendingRequests)
+            exit(1)
+        }
+        app.run()
     }
 
     @MainActor private static func verifyCaller(shellPath: String) async throws {

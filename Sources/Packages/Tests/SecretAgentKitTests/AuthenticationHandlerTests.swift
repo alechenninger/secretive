@@ -226,7 +226,7 @@ private struct TestSecret: Secret {
     @Test func backgroundAppMustBeARealOriginWithAVerifiedChain() throws {
         let path = "/Users/me/Library/Application Support/Rex Server.app/Contents/MacOS/rex"
         let service = request(shellID: 11, appName: nil, appPath: path)
-        #expect(service.timedScopes.map(\.pid) == [10, 11])
+        #expect(service.timedScopes.compactMap(\.pid) == [10, 11])
         #expect(service.timedApprovalRestriction == nil)
         #expect(request(shellID: 11, shellVerified: false, appName: nil, appPath: path).timedScopes.isEmpty)
         #expect(request(appName: nil, appPath: path, parentPID: 12).matchingScope == nil)
@@ -244,14 +244,14 @@ private struct TestSecret: Secret {
         #expect(request(mayReuse: false).timedApprovalRestriction == .unverifiedSession)
         #expect(request(supportsTimedApprovals: false).timedApprovalRestriction == .unsupportedStore)
         #expect(request(supportsTimedApprovals: false).timedScopes.isEmpty)
-        #expect(request(shellID: 11, shellStart: nil).timedScopes.map(\.pid) == [10])
+        #expect(request(shellID: 11, shellStart: nil).timedScopes.compactMap(\.pid) == [10])
     }
 
     @Test func narrowedApprovalPinsShellAndPreservesOtherChecks() async throws {
         let first = request(shellID: 11)
         let other = request(shellID: 12)
         let app = try #require(first.timedScopes.first)
-        let shell = try #require(first.timedScopes.last)
+        let shell = try #require(first.timedScopes.first { $0.pid == 11 })
         #expect(app.matches(other))
         #expect(shell.pid == 11)
         #expect(!shell.matches(other))
@@ -261,7 +261,7 @@ private struct TestSecret: Secret {
         #expect(!shell.matches(request(peerHash: nil, shellID: 11)))
         #expect(!shell.matches(request(secret: AnySecret(TestSecret()), shellID: 11)))
         #expect(!shell.matches(request(target: login(), shellID: 11)))
-        let ssh = try #require(request(target: login(), shellID: 11).timedScopes.last)
+        let ssh = try #require(request(target: login(), shellID: 11).timedScopes.first { $0.pid == 11 })
         #expect(!ssh.matches(request(target: login(user: "root"), shellID: 11)))
         #expect(!ssh.matches(request(target: login(hostKey: Data([9])), shellID: 11)))
         #expect(!ssh.matches(request(target: login(verified: false), shellID: 11)))
@@ -299,6 +299,77 @@ private struct TestSecret: Secret {
         await #expect(throws: CancellationError.self) { try await two.value }
         handler.endApproval(context.id)
         #expect(!context.valid(for: first))
+    }
+
+    @Test func verifiedChainChangesOnlyTheInstanceConstraint() throws {
+        let initial = request(shellID: 11)
+        let restarted = request(appID: 12, appStart: 21, shellID: 13)
+        let app = try #require(initial.timedScopes.first)
+        let chain = try #require(initial.timedScopes.first { $0.caller == .verifiedChain })
+        #expect(app.pid == 10)
+        #expect(chain.pid == nil)
+        #expect(!app.matches(restarted))
+        #expect(initial.matchingScope?.matches(restarted) == false)
+        #expect(chain.matches(restarted))
+        #expect(chain.matches(request(appStart: 21, shellID: 11)))
+        #expect(!chain.matches(request(appStart: nil, shellID: 11)))
+        #expect(!chain.matches(request(shellID: 11, appPath: "/another/Code")))
+        #expect(!chain.matches(request(appHash: Data([9]), shellID: 11)))
+        #expect(!chain.matches(request(peerHash: Data([6]), signerHash: Data([6]), shellID: 11)))
+        #expect(!chain.matches(request(peerHash: nil, shellID: 11)))
+        #expect(!chain.matches(request(shellID: 11, shellVerified: false)))
+        #expect(!chain.matches(request()))
+        #expect(!chain.matches(request(secret: AnySecret(TestSecret()), shellID: 11)))
+        #expect(!chain.matches(request(target: login(), shellID: 11)))
+        #expect(!chain.matches(request(target: .signature(.init(namespace: "file", hashAlgorithm: "sha512", hash: Data())), shellID: 11)))
+        #expect(!chain.matches(request(mayReuse: false, shellID: 11)))
+        #expect(!chain.matches(request(supportsTimedApprovals: false, shellID: 11)))
+
+        let ssh = try #require(request(target: login()).timedScopes.first { $0.caller == .verifiedChain })
+        #expect(ssh.matches(request(appID: 12, target: login(host: "alias.example.com"))))
+        #expect(!ssh.matches(request(appID: 12, target: login(user: "root"))))
+        #expect(!ssh.matches(request(appID: 12, target: login(hostKey: Data([9])))))
+        #expect(!ssh.matches(request(appID: 12, target: login(verified: false))))
+        #expect(!ssh.matches(request(appID: 12)))
+    }
+
+    @Test func onlyAnExplicitTimedChoiceCanCoverOtherAppInstances() async throws {
+        let handler = AuthenticationHandler { _, _ in true }
+        handler.setPendingRequestHandler { _ in }
+        handler.toggleReview()
+        let initial = request()
+        let restarted = request(appID: 12, appStart: 21)
+        let chain = try #require(restarted.timedScopes.first { $0.caller == .verifiedChain })
+        let one = enqueue(initial, in: handler)
+        let two = enqueue(restarted, in: handler)
+        try await waitForRequest(initial, in: handler)
+        try await waitForRequest(restarted, in: handler)
+        #expect(handler.requestGroups.count == 2)
+        await #expect(throws: CancellationError.self) {
+            try await handler.approveRequests([initial, restarted])
+        }
+        await #expect(throws: CancellationError.self) {
+            try await handler.approveRequests([initial], scope: chain)
+        }
+        try await handler.approveRequests([initial], duration: .fiveMinutes)
+        let first = try await one.value
+        #expect(!first.valid(for: restarted))
+        #expect(handler.requestGroups == [[restarted]])
+        handler.endApproval(first.id)
+
+        let another = request(appID: 13, appStart: 22)
+        let three = enqueue(another, in: handler)
+        try await waitForRequest(another, in: handler)
+        try await handler.approveRequests([restarted], duration: .fiveMinutes, scope: chain)
+        let active = try await two.value
+        try #require(!handler.hasPendingRequests)
+        #expect(try await three.value.id == active.id)
+        #expect(handler.activeApprovals.first?.scope == chain)
+        #expect(active.valid(for: initial))
+        let expired = AuthenticationContext(authenticated: active, scope: chain, until: .now)
+        #expect(!expired.valid(for: initial))
+        handler.endApproval(active.id)
+        #expect(!active.valid(for: initial))
     }
 
     @Test func keyWithoutAuthenticationRemainsImmediate() async throws {

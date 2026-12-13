@@ -12,45 +12,66 @@ public enum ApprovalDuration: Int, CaseIterable, Hashable, Sendable {
     }
 }
 
-/// A timed approval can pin one additional process in the verified chain.
-/// Selecting the origin preserves the default app-wide match.
+/// The caller choice only controls which process instances must match.
+/// Every choice requires the same key, verified executable chain and use.
 public struct TimedApprovalScope: Hashable, Sendable {
-    public let name: String
-    public let pid: Int32
-    public let isOrigin: Bool
-    private let startTime: UInt64
-    private let position: Int
-    private let matching: MatchingApprovalScope
+    public enum Caller: Hashable, Sendable {
+        case app(pid: Int32)
+        case process(pid: Int32, startTime: UInt64, position: Int)
+        case verifiedChain
+    }
 
-    fileprivate init?(_ request: SignatureRequest, position: Int) {
-        let chain = request.provenance.chain
-        let process = chain[position]
-        guard let matching = request.matchingScope, matching.supportsTimedApprovals,
-              process.pid > 1, let startTime = process.startTime else { return nil }
-        self.name = process.displayName
-        self.pid = process.pid
-        self.isOrigin = position == chain.count - 1
-        self.startTime = startTime
-        self.position = position
-        self.matching = matching
+    public let name: String
+    public let caller: Caller
+    fileprivate let matching: MatchingApprovalScope
+
+    public var pid: Int32? {
+        switch caller {
+        case .app(let pid), .process(let pid, _, _): pid
+        case .verifiedChain: nil
+        }
     }
 
     public var description: String {
-        String(localized: "\(name) (PID \(String(pid)))")
+        switch caller {
+        case .app(let pid):
+            String(localized: "This \(name) instance (PID \(String(pid)))")
+        case .process(let pid, _, _):
+            String(localized: "\(name) (PID \(String(pid)))")
+        case .verifiedChain:
+            String(localized: "Verified chain across \(name) launches")
+        }
     }
 
     public func matches(_ request: SignatureRequest) -> Bool {
-        guard matching.matches(request) else { return false }
-        // Matching scopes have identical executable chains, including length.
-        let process = request.provenance.chain[position]
-        return process.pid == pid && process.startTime == startTime
+        switch caller {
+        case .app:
+            return matching.matches(request)
+        case .process(let pid, let startTime, let position):
+            guard matching.matches(request) else { return false }
+            // Matching scopes have identical executable chains, including length.
+            let process = request.provenance.chain[position]
+            return process.pid == pid && process.startTime == startTime
+        case .verifiedChain:
+            return matching.matchesAcrossInstances(request)
+        }
     }
 }
 
 extension SignatureRequest {
-    /// Order from app to SSH client so that the default matches the entire app instance.
+    /// The app instance stays first so the broader option always requires explicit selection.
     public var timedScopes: [TimedApprovalScope] {
-        provenance.chain.indices.reversed().compactMap { TimedApprovalScope(self, position: $0) }
+        guard let matching = matchingScope, matching.supportsTimedApprovals else { return [] }
+        let origin = provenance.origin
+        var options = [TimedApprovalScope(name: origin.displayName, caller: .app(pid: origin.pid), matching: matching)]
+        for position in provenance.chain.indices.dropLast().reversed() {
+            let process = provenance.chain[position]
+            guard process.pid > 1, let startTime = process.startTime else { continue }
+            let caller = TimedApprovalScope.Caller.process(pid: process.pid, startTime: startTime, position: position)
+            options.append(.init(name: process.displayName, caller: caller, matching: matching))
+        }
+        options.append(.init(name: origin.displayName, caller: .verifiedChain, matching: matching))
+        return options
     }
 }
 
