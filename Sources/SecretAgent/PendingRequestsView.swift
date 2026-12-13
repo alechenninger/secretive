@@ -91,6 +91,7 @@ private struct RequestReview: View {
     let review: AuthenticationHandler.Review
     let handler: AuthenticationHandler
     @State var selection: ApprovalSelection?
+    @State private var accessError: String?
 
     var body: some View {
         let count = selection.map { handler.waitingCount(for: $0.scope) }
@@ -98,6 +99,10 @@ private struct RequestReview: View {
             header
             requestDetails
             Divider()
+            if let accessError {
+                Label(accessError, systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(.secondary)
+            }
             if let choice = Binding($selection), let count {
                 // A disconnected client can no longer tell us when a pinned
                 // ancestor exits. Refresh its status while the review stays open.
@@ -121,6 +126,9 @@ private struct RequestReview: View {
             }
         }
         .disabled(handler.isAuthenticating)
+        .onChange(of: first.provenance) {
+            selection = handler.suggestedApproval(for: first)
+        }
     }
 
     private var first: SignatureRequest { review.reference }
@@ -233,6 +241,12 @@ private struct RequestReview: View {
                     Spacer()
                     if selection != nil {
                         instancePicker(row: row, process: process)
+                    } else if first.canGrantReadAccess(to: process) {
+                        Button("Grant Read Access…") {
+                            Task { await requestAccess(to: process) }
+                        }
+                        .controlSize(.small)
+                        .help("Let Secretive inspect this executable and remember read access. Signing still requires approval.")
                     }
                 }
                 .padding(.leading, CGFloat(row) * indent)
@@ -256,6 +270,19 @@ private struct RequestReview: View {
             }
             .font(.caption)
             .foregroundStyle(.secondary)
+        }
+    }
+
+    private func requestAccess(to process: SigningRequestProvenance.Process) async {
+        guard let window = NSApp.keyWindow else { return }
+        accessError = nil
+        let request = first
+        let picker = ExecutablePicker(path: process.path)
+        guard let url = await picker.select(in: window) else { return }
+        do {
+            try handler.grantReadAccess(url, to: process, for: request)
+        } catch {
+            accessError = error.localizedDescription
         }
     }
 
@@ -364,6 +391,37 @@ private struct RequestReview: View {
                 }
             }
         }
+    }
+}
+
+/// Guide the user to one executable. The agent independently validates the
+/// returned URL before storing any permission, including for typed paths.
+@MainActor private final class ExecutablePicker: NSObject, NSOpenSavePanelDelegate {
+    let executable: URL
+
+    init(path: String) {
+        executable = URL(filePath: path, directoryHint: .notDirectory)
+    }
+
+    func select(in window: NSWindow) async -> URL? {
+        let panel = NSOpenPanel()
+        panel.delegate = self
+        defer { withExtendedLifetime(self) {} }
+        panel.canChooseDirectories = false
+        panel.canChooseFiles = true
+        panel.allowsMultipleSelection = false
+        panel.resolvesAliases = false
+        panel.treatsFilePackagesAsDirectories = true
+        panel.showsHiddenFiles = true
+        panel.directoryURL = executable.deletingLastPathComponent()
+        panel.prompt = String(localized: "Grant Read Access")
+        panel.message = String(localized: "Select “\(executable.lastPathComponent)” to let Secretive check its signature now and on future requests. You’ll still choose whether to allow signing.")
+        guard await panel.beginSheetModal(for: window) == .OK else { return nil }
+        return panel.url
+    }
+
+    func panel(_ sender: Any, shouldEnable url: URL) -> Bool {
+        url.hasDirectoryPath || url.path.utf8.elementsEqual(executable.path.utf8)
     }
 }
 

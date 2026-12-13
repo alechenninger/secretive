@@ -73,6 +73,13 @@ struct SecretAgent: AgentLifecycle {
                     Text("\(approval.request.secret.name) · \(approval.scope.description)")
                 }
             }
+            if !authenticationHandler.readableExecutables.isEmpty {
+                Menu("Forget Read Access") {
+                    ForEach(authenticationHandler.readableExecutables, id: \.self) { path in
+                        Button(path) { authenticationHandler.forgetReadAccess(path) }
+                    }
+                }
+            }
         } label: {
             Image(systemName: authenticationHandler.activeApprovals.isEmpty ? "lock" : "lock.open")
                 .accessibilityLabel("Secretive approvals")

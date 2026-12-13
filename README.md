@@ -29,7 +29,9 @@ The initial selection is the current app instance for five minutes. Secretive re
 
 The tree starts with the app. Each indented program was started by the program above it. Secretive shows the app name or executable filename when available. Open **Verification details** to inspect process IDs, paths and the reason for each warning. Every matching request must use the same key and the same signed programs in the same order.
 
-If macOS denies Secretive permission to inspect a program, its signature is unknown. Secretive reports unsigned programs and invalid signatures separately. Any failed check limits the request to **Allow Once** or **Deny**.
+If macOS denies Secretive permission to inspect a program, choose **Grant Read Access…** beside it when available. Select the named executable in the folder that opens. Secretive rechecks the running programs and the connected client. If all checks pass, you can choose a duration in the same review. Granting file access alone never approves a signature. You can also cancel the picker and choose **Allow Once** or **Deny**.
+
+Secretive remembers read access only for that executable at that path. An extension update that installs in a new directory requires a new grant. Choose **Forget Read Access** from the menu bar lock to remove a saved grant. Use **End Now** to end an active signing approval separately. Unsigned programs and invalid signatures remain ineligible for timed approval.
 
 - **This instance** requires the same running process and selects its parents too. Choose it on a shell to limit the approval to that shell session.
 - **Any instance** allows new runs of that program and the programs below it. Choose it on the top row to include other app instances and relaunches during the approval.

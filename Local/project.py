@@ -37,6 +37,10 @@ for item in groups["SecretAgent"]:
 entitlements = source / "Secretive/Secretive.entitlements"
 values = plistlib.loads(entitlements.read_bytes())
 del values["keychain-access-groups"]
+# The combined app hosts the agent's read-only executable picker.
+agent_permissions = plistlib.loads((source / "SecretAgent/SecretAgent.entitlements").read_bytes())
+for permission in ["com.apple.security.files.user-selected.read-only", "com.apple.security.files.bookmarks.app-scope"]:
+    values[permission] = agent_permissions[permission]
 entitlements.write_bytes(plistlib.dumps(values))
 info = source / "Secretive/Info.plist"
 metadata = plistlib.loads(info.read_bytes())

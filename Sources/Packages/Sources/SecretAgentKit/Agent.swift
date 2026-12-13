@@ -197,19 +197,19 @@ extension Agent {
             secret: secret, provenance: provenance, target: target,
             mayReuseApproval: mayReuseApproval, supportsTimedApprovals: store.supportsTimedApprovals
         )
-        let context = try await authenticationHandler.authenticatedContext(for: request)
+        let (reviewed, context) = try await authenticationHandler.authorization(for: request)
         try Task.checkCancellation()
-        guard context.valid(for: request) else { throw CancellationError() }
+        guard reviewed.id == request.id, context.valid(for: reviewed) else { throw CancellationError() }
         let result: Data
         do {
-            result = try await store.sign(data: data, with: secret, for: provenance, target: target, context: context.laContext)
+            result = try await store.sign(data: data, with: secret, for: reviewed.provenance, target: target, context: context.laContext)
         } catch {
             await authenticationHandler.discardApproval(for: context)
             throw error
         }
         let signedData = signatureWriter.data(secret: secret, signature: result)
         let use = await authenticationHandler.recordSignature(using: context)
-        try await witness?.witness(accessTo: secret, from: store, by: provenance, target: target, approvalUse: use)
+        try await witness?.witness(accessTo: secret, from: store, by: reviewed.provenance, target: target, approvalUse: use)
         logger.debug("Agent signed request")
         return signedData
     }

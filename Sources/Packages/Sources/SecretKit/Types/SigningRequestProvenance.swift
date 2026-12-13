@@ -12,6 +12,8 @@ public struct SigningRequestProvenance: Hashable, Sendable {
 
     /// Independent verification using the socket peer's audit token, when available.
     public let peerVerification: CodeVerification?
+    /// Retain the original socket identity if a file grant lets us repeat verification.
+    package var peerAuditToken: Data?
 
     public init(root: Process, date: Date = .now, peerVerification: CodeVerification? = nil) {
         self.chain = [root]

@@ -13,9 +13,21 @@ extension SigningRequestTracer {
     /// - Parameter fileHandle: The reader involved in processing the request.
     /// - Returns: A ``SecretKit.SigningRequestProvenance`` describing the origin of the request.
     func provenance(from fileHandle: FileHandle) -> SigningRequestProvenance {
-        let firstInfo = process(from: fileHandle.pidOfConnectedProcess)
-        let peer = fileHandle.peerAuditToken.map { verify(attributes: [kSecGuestAttributeAudit: $0]) }
+        provenance(pid: fileHandle.pidOfConnectedProcess, auditToken: fileHandle.peerAuditToken)
+    }
+
+    func retrace(_ original: SigningRequestProvenance) throws -> SigningRequestProvenance {
+        guard let pid = original.chain.first?.pid, let token = original.peerAuditToken else {
+            throw AccessError.changedCaller
+        }
+        return provenance(pid: pid, auditToken: token)
+    }
+
+    private func provenance(pid: Int32, auditToken: Data?) -> SigningRequestProvenance {
+        let firstInfo = process(from: pid)
+        let peer = auditToken.map { verify(attributes: [kSecGuestAttributeAudit: $0], path: firstInfo.path) }
         var provenance = SigningRequestProvenance(root: firstInfo, peerVerification: peer)
+        provenance.peerAuditToken = auditToken
         // Background app services may have no NSRunningApplication. Keep the
         // service as the origin instead of following it up to launchd.
         while provenance.origin.appName == nil,
@@ -63,7 +75,7 @@ extension SigningRequestTracer {
         let pathLength = unsafe proc_pidpath(pid, &pathBuffer, UInt32(pathBuffer.count))
         let path = pathLength > 0 ? String(decoding: pathBuffer.prefix(while: { $0 != 0 }), as: UTF8.self) : ""
         let startTime = unsafe startTime(of: pidAndNameInfo)
-        let verification = verify(attributes: [kSecGuestAttributePid: pid])
+        let verification = verify(attributes: [kSecGuestAttributePid: pid], path: path)
         return .init(pid: pid, processName: procName, appName: appName(for: pid), iconURL: iconURL(for: pid),
                      path: path, verification: verification, parentPID: ppid, startTime: startTime)
     }
@@ -71,6 +83,12 @@ extension SigningRequestTracer {
     private func startTime(of info: kinfo_proc) -> UInt64? {
         let started = unsafe info.kp_proc.p_starttime
         return started.tv_sec > 0 ? UInt64(started.tv_sec) * 1_000_000 + UInt64(started.tv_usec) : nil
+    }
+
+    private func verify(attributes: [CFString: Any], path: String) -> CodeVerification {
+        let result = verify(attributes: attributes)
+        guard result == .failure(.permissionDenied), !path.isEmpty else { return result }
+        return ExecutableAccess().withAccess(to: path) { verify(attributes: attributes) } ?? result
     }
 
     private func verify(attributes: [CFString: Any]) -> CodeVerification {

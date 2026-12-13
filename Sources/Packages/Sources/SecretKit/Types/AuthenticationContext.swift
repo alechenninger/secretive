@@ -19,13 +19,23 @@ public struct SignatureRequest: Identifiable, Hashable, Sendable, Comparable {
     public let target: SigningRequestTarget?
     public let matchingScope: MatchingApprovalScope?
     public let timedApprovalRestriction: ApprovalRestriction?
+    package let mayReuseApproval: Bool
+    package let supportsTimedApprovals: Bool
 
     public init(secret: AnySecret, provenance: SigningRequestProvenance, target: SigningRequestTarget?, mayReuseApproval: Bool = false, supportsTimedApprovals: Bool = false) {
-        self.id = UUID()
-        self.date = Date()
+        self.init(id: UUID(), date: Date(), secret: secret, provenance: provenance, target: target,
+                  mayReuseApproval: mayReuseApproval, supportsTimedApprovals: supportsTimedApprovals)
+    }
+
+    private init(id: UUID, date: Date, secret: AnySecret, provenance: SigningRequestProvenance,
+                 target: SigningRequestTarget?, mayReuseApproval: Bool, supportsTimedApprovals: Bool) {
+        self.id = id
+        self.date = date
         self.secret = secret
         self.provenance = provenance
         self.target = target
+        self.mayReuseApproval = mayReuseApproval
+        self.supportsTimedApprovals = supportsTimedApprovals
         do {
             matchingScope = try MatchingApprovalScope(
                 secret: secret, provenance: provenance, target: target,
@@ -36,6 +46,11 @@ public struct SignatureRequest: Identifiable, Hashable, Sendable, Comparable {
             matchingScope = nil
             timedApprovalRestriction = error
         }
+    }
+
+    package func rechecking(_ provenance: SigningRequestProvenance) -> SignatureRequest {
+        SignatureRequest(id: id, date: date, secret: secret, provenance: provenance, target: target,
+                         mayReuseApproval: mayReuseApproval, supportsTimedApprovals: supportsTimedApprovals)
     }
 
     public static func < (lhs: SignatureRequest, rhs: SignatureRequest) -> Bool {

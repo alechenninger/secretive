@@ -46,6 +46,8 @@ The local build has a separate bundle identifier, `local.secretive.Host`. The ma
 
 **Always Allow** in a Keychain prompt lets this build read that particular item again. Signing still follows the key’s authentication policy. Settings include the last confirmed caller choice and duration for SSH and Git, each associated with a fingerprint of the key, verified chain and intended use. Timed approvals live in memory and end when Secretive Local quits, including approvals that cover multiple launches of the calling app.
 
+**Grant Read Access…** uses the macOS file picker to let the sandbox inspect one executable. The app saves its path and a read-only security-scoped bookmark in its local preferences. It checks the path and verifies the code again on future connections. A stale bookmark or a new version directory requires another grant. Use **Forget Read Access** in the menu bar lock to remove a bookmark.
+
 P-384 restoration relies on the undocumented `toid` attribute. A future macOS release could break it. The app checks that the restored key is a Secure Enclave key and passes along the authentication context used by the approval handler. There is no software key fallback. The local edition cannot import keys from the prebuilt app, and the wrapped tokens do not transfer to another Mac.
 
 Local builds skip the upstream updater. To upgrade, quit the local app, move the previous copy aside, then repeat the build and install commands. Keep the previous copy until you have tested the replacement. A rebuild can change the ad-hoc code hash, so macOS may prompt for Keychain or container access again. Only approve the app you built and expect to be running. If necessary, quit the replacement and restore the previous copy at its original path.

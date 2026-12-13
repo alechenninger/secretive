@@ -104,9 +104,13 @@ public final class AuthenticationContext: AuthenticationContextProtocol {
         let context: AuthenticationContext
     }
 
+    /// The request returned to the signer includes any verification completed
+    /// while its review was open. Its key, operation and request ID never change.
+    typealias Authorization = (request: SignatureRequest, context: AuthenticationContext)
+
     private struct PendingRequest {
         let request: SignatureRequest
-        let response: CheckedContinuation<AuthenticationContext, any Error>
+        let response: CheckedContinuation<Authorization, any Error>
     }
 
     private enum ReviewGroup: Hashable {
@@ -133,6 +137,7 @@ public final class AuthenticationContext: AuthenticationContextProtocol {
 
     public private(set) var reviewID: UUID?
     public private(set) var reviewNextRequest = false
+    public private(set) var readableExecutables = ExecutableAccess().paths
     public var hasPendingRequests: Bool { !pending.isEmpty }
     public var isAuthenticating: Bool { currentAuthentication != nil }
 
@@ -202,13 +207,53 @@ public final class AuthenticationContext: AuthenticationContextProtocol {
         reviewSources[ReviewGroup(request)] = request
     }
 
-    func authenticatedContext(for request: SignatureRequest) async throws -> AuthenticationContext {
+    /// The open panel has already started read access for the selected URL.
+    public func grantReadAccess(_ url: URL, to process: SigningRequestProvenance.Process, for request: SignatureRequest) throws {
+        defer { url.stopAccessingSecurityScopedResource() }
+        guard ExecutableAccess.matches(url, path: process.path) else { throw AccessError.wrongFile }
+        let tracer = SigningRequestTracer()
+        let fresh = try tracer.retrace(request.provenance)
+        try refresh(request, afterReading: process, provenance: fresh)
+        guard fresh.chain.first(where: { $0.pid == process.pid })?.validSignature == true else { return }
+        let access = ExecutableAccess()
+        try access.remember(url, for: process.path)
+        readableExecutables = access.paths
+
+        // Requests that arrived before the picker closed have separate socket
+        // identities. Recheck each independently before regrouping them.
+        for other in pending.values.map(\.request) where other.id != request.id {
+            guard let denied = other.provenance.chain.first(where: {
+                $0.path.utf8.elementsEqual(process.path.utf8) && other.canGrantReadAccess(to: $0)
+            }) else { continue }
+            try? refresh(other, afterReading: denied, provenance: tracer.retrace(other.provenance))
+        }
+    }
+
+    public func forgetReadAccess(_ path: String) {
+        let access = ExecutableAccess()
+        access.forget(path)
+        readableExecutables = access.paths
+    }
+
+    func refresh(_ request: SignatureRequest, afterReading process: SigningRequestProvenance.Process,
+                 provenance: SigningRequestProvenance) throws {
+        let oldGroup = ReviewGroup(request)
+        guard !isAuthenticating, let waiting = pending[request.id], waiting.request == request,
+              reviewSources[oldGroup] == request else { throw AccessError.changedCaller }
+        let updated = try request.reverified(afterReading: process, provenance: provenance)
+        pending[request.id] = PendingRequest(request: updated, response: waiting.response)
+        reviewSources[oldGroup] = nil
+        addReviews()
+    }
+
+    func authorization(for original: SignatureRequest) async throws -> Authorization {
         try Task.checkCancellation()
+        let request = applyingSavedAccess(to: original)
         guard request.secret.authenticationRequirement.required else {
-            return AuthenticationContext(secret: request.secret, requests: [request])
+            return (request, AuthenticationContext(secret: request.secret, requests: [request]))
         }
         if let approval = approvals.values.first(where: { $0.context.valid(for: request) }) {
-            return approval.context
+            return (request, approval.context)
         }
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { response in
@@ -216,12 +261,20 @@ public final class AuthenticationContext: AuthenticationContextProtocol {
                 advance()
             }
         } onCancel: {
-            Task { @MainActor in self.disconnected(request) }
+            Task { @MainActor in self.disconnected(request.id) }
         }
     }
 
-    private func disconnected(_ request: SignatureRequest) {
-        guard pending[request.id] != nil else { return }
+    /// A long-lived socket may predate a grant made in a different review.
+    private func applyingSavedAccess(to request: SignatureRequest) -> SignatureRequest {
+        guard let process = request.provenance.chain.first(where: {
+            readableExecutables.contains($0.path) && request.canGrantReadAccess(to: $0)
+        }), let fresh = try? SigningRequestTracer().retrace(request.provenance) else { return request }
+        return (try? request.reverified(afterReading: process, provenance: fresh)) ?? request
+    }
+
+    private func disconnected(_ id: UUID) {
+        guard let request = pending[id]?.request else { return }
         let oneTime = !authenticatingTimedApproval && currentAuthentication?.valid(for: request) == true
         guard reviewID != nil, request.matchingScope?.supportsTimedApprovals == true, !oneTime else {
             denyRequests([request])
@@ -264,7 +317,7 @@ public final class AuthenticationContext: AuthenticationContextProtocol {
             let success = try? await evaluate(context, first.secret.authenticationRequirement == .biometryCurrent)
             guard reviewID == nil, let waiting = pending.removeValue(forKey: first.id) else { return }
             if success == true {
-                waiting.response.resume(returning: context)
+                waiting.response.resume(returning: (waiting.request, context))
             } else {
                 waiting.response.resume(throwing: CancellationError())
             }
@@ -412,7 +465,7 @@ public final class AuthenticationContext: AuthenticationContextProtocol {
 
     private func resolve(_ requests: [SignatureRequest], with context: AuthenticationContext) {
         for request in requests {
-            pending.removeValue(forKey: request.id)?.response.resume(returning: context)
+            pending.removeValue(forKey: request.id)?.response.resume(returning: (request, context))
         }
         finishReviews(for: requests)
     }

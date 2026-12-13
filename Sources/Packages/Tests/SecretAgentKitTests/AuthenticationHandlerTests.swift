@@ -49,7 +49,7 @@ private struct TestSecret: Secret {
 
     private func enqueue(_ request: SignatureRequest, in handler: AuthenticationHandler) -> Task<AuthenticationContext, any Error> {
         Task {
-            try await handler.authenticatedContext(for: request)
+            try await handler.authorization(for: request).context
         }
     }
 
@@ -72,7 +72,7 @@ private struct TestSecret: Secret {
         let serving = Task {
             try await session.serve { messages in
                 for await _ in messages {
-                    _ = try await handler.authenticatedContext(for: first)
+                    _ = try await handler.authorization(for: first).context
                     Issue.record("A disconnected client received an approval")
                 }
             }
@@ -137,7 +137,7 @@ private struct TestSecret: Secret {
         #expect(handler.reviews.isEmpty)
         let retry = request(target: login(), shellID: 12)
         try #require(approval.scope.matches(retry))
-        let context = try await handler.authenticatedContext(for: retry)
+        let context = try await handler.authorization(for: retry).context
         #expect(context.id == approval.id)
         #expect(!context.valid(for: request(target: login(user: "other"), shellID: 12)))
         #expect(!context.valid(for: request(target: login(hostKey: Data([9])), shellID: 12)))
@@ -486,6 +486,124 @@ private struct TestSecret: Secret {
         #expect(request(signerHash: Data([8])).timedApprovalRestriction == .unverifiedPeer(nil))
     }
 
+    @Test func grantingInspectionRefreshesTheSameReviewWithoutApprovingIt() async throws {
+        let handler = AuthenticationHandler { _, _ in true }
+        handler.setPendingRequestHandler { _ in }
+        let original = request(shellID: 11, shellVerification: .failure(.permissionDenied), signerStart: 4)
+        let waiting = Task { try await handler.authorization(for: original) }
+        try await waitForRequest(original, in: handler)
+        let window = try #require(handler.reviewID)
+        let shell = original.provenance.chain[1]
+        #expect(original.canGrantReadAccess(to: shell))
+        #expect(!original.canGrantReadAccess(to: original.provenance.origin))
+        #expect(handler.suggestedApproval(for: original) == nil)
+        let fresh = request(shellID: 11, signerStart: 4).provenance
+        try handler.refresh(original, afterReading: shell, provenance: fresh)
+        let review = try #require(handler.reviews.first)
+        #expect(handler.reviewID == window)
+        #expect(review.reference.id == original.id)
+        #expect(review.reference.date == original.date)
+        #expect(review.waiting == [review.reference])
+        #expect(handler.activeApprovals.isEmpty)
+        #expect(handler.hasPendingRequests)
+        await #expect(throws: CancellationError.self) { try await handler.approveRequests([original]) }
+        let choice = try #require(handler.suggestedApproval(for: review.reference))
+        try await handler.approveReview(review, selection: choice)
+        let result = try await waiting.value
+        #expect(result.request == review.reference)
+        #expect(result.context.valid(for: result.request))
+        #expect(!result.context.valid(for: original))
+        #expect(!result.context.valid(for: request(shellID: 11, shellVerification: .success(Data([9])))))
+    }
+
+    @Test func inspectionCannotReplaceTheCallerOrChangeTheOriginalPolicy() async throws {
+        let handler = AuthenticationHandler { _, _ in true }
+        handler.setPendingRequestHandler { _ in }
+        let original = request(shellID: 11, shellVerification: .failure(.permissionDenied), signerStart: 4)
+        let shell = original.provenance.chain[1]
+        let waiting = enqueue(original, in: handler)
+        try await waitForRequest(original, in: handler)
+        for changed in [
+            request(shellID: 11, signerStart: 5),
+            request(shellID: 11, shellStart: 31, signerStart: 4),
+            request(shellID: 12, signerStart: 4),
+            request(appHash: Data([9]), shellID: 11, signerStart: 4),
+            request(shellID: 11, signerStart: 4, appPath: "/another/Code"),
+            request(peerVerification: nil, shellID: 11, signerStart: 4),
+            request(signerStart: 4)
+        ] {
+            #expect(throws: (any Error).self) {
+                try handler.refresh(original, afterReading: shell, provenance: changed.provenance)
+            }
+        }
+        #expect(handler.reviews.first?.reference == original)
+        #expect(handler.activeApprovals.isEmpty)
+        let unsupported = request(supportsTimedApprovals: false, shellID: 11, shellVerification: .failure(.permissionDenied))
+        #expect(!unsupported.canGrantReadAccess(to: shell))
+        let invalid = request(shellID: 11, shellVerification: .failure(.invalidSignature))
+        #expect(!invalid.canGrantReadAccess(to: invalid.provenance.chain[1]))
+        let unbound = request(mayReuse: false, shellID: 11, shellVerification: .failure(.permissionDenied))
+        #expect(!unbound.canGrantReadAccess(to: shell))
+        waiting.cancel()
+        await #expect(throws: CancellationError.self) { try await waiting.value }
+        #expect(throws: (any Error).self) {
+            try handler.refresh(original, afterReading: shell, provenance: request(shellID: 11, signerStart: 4).provenance)
+        }
+        #expect(handler.reviews.isEmpty)
+    }
+
+    @Test func disconnectAfterGrantKeepsOnlyTheReverifiedReview() async throws {
+        let handler = AuthenticationHandler(processStartTime: { _ in 20 }) { _, _ in true }
+        handler.setPendingRequestHandler { _ in }
+        let original = request(shellID: 11, shellVerification: .failure(.permissionDenied), signerStart: 4)
+        let waiting = enqueue(original, in: handler)
+        try await waitForRequest(original, in: handler)
+        let retry = request(shellID: 11, signerStart: 4)
+        try handler.refresh(original, afterReading: original.provenance.chain[1], provenance: retry.provenance)
+        waiting.cancel()
+        await #expect(throws: CancellationError.self) { try await waiting.value }
+        let review = try #require(handler.reviews.first)
+        #expect(review.waiting.isEmpty)
+        let choice = try #require(handler.suggestedApproval(for: review.reference))
+        try await handler.approveReview(review, selection: choice)
+        #expect(choice.scope.matches(retry))
+        #expect(handler.activeApprovals.count == 1)
+    }
+
+    @Test func simultaneousRequestsCanOnlyJoinAfterIndependentVerification() async throws {
+        let handler = AuthenticationHandler { _, _ in true }
+        handler.setPendingRequestHandler { _ in }
+        let first = request(shellID: 11, shellVerification: .failure(.permissionDenied), signerStart: 4)
+        let second = request(shellID: 12, shellVerification: .failure(.permissionDenied), signerStart: 5)
+        let one = enqueue(first, in: handler)
+        let two = enqueue(second, in: handler)
+        try await waitForRequest(first, in: handler)
+        try await waitForRequest(second, in: handler)
+        let fresh = request(shellID: 11, signerStart: 4).provenance
+        try handler.refresh(first, afterReading: first.provenance.chain[1], provenance: fresh)
+        #expect(throws: (any Error).self) {
+            try handler.refresh(second, afterReading: second.provenance.chain[1], provenance: fresh)
+        }
+        #expect(handler.reviews.count == 2)
+        try handler.refresh(second, afterReading: second.provenance.chain[1],
+                            provenance: request(shellID: 12, signerStart: 5).provenance)
+        #expect(handler.reviews.count == 1)
+        let review = try #require(handler.reviews.first)
+        #expect(review.waiting.count == 2)
+        let choice = try #require(handler.suggestedApproval(for: review.reference))
+        try await handler.approveReview(review, selection: choice)
+        #expect(try await one.value.id == two.value.id)
+    }
+
+    @Test func accessCannotTurnAnInvalidSignatureIntoAnApproval() throws {
+        let denied = request(shellID: 11, shellVerification: .failure(.permissionDenied), signerStart: 4)
+        let invalid = request(shellID: 11, shellVerification: .failure(.invalidSignature), signerStart: 4)
+        let updated = try denied.reverified(afterReading: denied.provenance.chain[1], provenance: invalid.provenance)
+        #expect(updated.timedApprovalRestriction == .unverifiedProcess("bash", .invalidSignature))
+        #expect(updated.matchingScope == nil)
+        #expect(!updated.canGrantReadAccess(to: updated.provenance.chain[1]))
+    }
+
     @Test func ineligibleRequestsExplainWhy() {
         #expect(request(shellID: 11, shellVerification: .success(Data())).timedApprovalRestriction == .unverifiedProcess("bash", .missingCodeHash))
         #expect(request(appPath: "").timedApprovalRestriction == .unverifiedProcess("Visual Studio Code", .pathUnavailable))
@@ -584,7 +702,7 @@ private struct TestSecret: Secret {
         #expect(!context.valid(for: other))
         let repeated = request(shellID: 11)
         try #require(context.valid(for: repeated))
-        #expect(try await handler.authenticatedContext(for: repeated).id == context.id)
+        #expect(try await handler.authorization(for: repeated).context.id == context.id)
         #expect(evaluations == 1)
         handler.denyRequests([other])
         await #expect(throws: CancellationError.self) { try await two.value }
@@ -725,8 +843,8 @@ private struct TestSecret: Secret {
         try await handler.approveRequests([commit], duration: .fiveMinutes)
         let git = try await third.value
         #expect(git.id != ssh.id)
-        #expect(try await handler.authenticatedContext(for: request(target: login())).id == ssh.id)
-        #expect(try await handler.authenticatedContext(for: request()).id == git.id)
+        #expect(try await handler.authorization(for: request(target: login())).context.id == ssh.id)
+        #expect(try await handler.authorization(for: request()).context.id == git.id)
         #expect(reviews == 2)
         #expect(prompts == 2)
     }
@@ -802,10 +920,10 @@ private struct TestSecret: Secret {
         let first = request(target: login(verified: false))
         let biometric = TestSecret(attributes: .init(keyType: .ecdsa256, authentication: .biometryCurrent))
         let second = request(secret: AnySecret(biometric))
-        let single = try await handler.authenticatedContext(for: first)
+        let single = try await handler.authorization(for: first).context
         #expect(single.valid(for: first))
         #expect(handler.recordSignature(using: single) == nil)
-        #expect(try await handler.authenticatedContext(for: second).valid(for: second))
+        #expect(try await handler.authorization(for: second).context.valid(for: second))
         #expect(policies == [false, true])
         #expect(handler.activeApprovals.isEmpty)
         #expect(!handler.hasPendingRequests)
