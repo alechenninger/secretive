@@ -7,7 +7,7 @@ import Testing
 private struct TestSecret: Secret {
     let id = UUID()
     let name = "Test"
-    let publicKey = Data()
+    var publicKey: Data { Data(id.uuidString.utf8) }
     var attributes = Attributes(keyType: .ecdsa256, authentication: .presenceRequired)
 }
 
@@ -400,9 +400,109 @@ private struct TestSecret: Secret {
         #expect(!handler.hasPendingRequests)
     }
 
-    @Test func individualRequestsGoStraightToSystemAuthentication() async throws {
+    @Test func automaticReviewCoalescesABurstAndSeparatesSSHFromGit() async throws {
+        var reviews = 0
+        var prompts = 0
+        var finish: CheckedContinuation<Bool, Never>?
+        let handler = AuthenticationHandler { _, _ in
+            prompts += 1
+            if prompts == 1 && reviews == 1 { return await withCheckedContinuation { finish = $0 } }
+            return true
+        }
+        handler.setPendingRequestHandler { _ in reviews += 1 }
+        let pull = request(target: login())
+        let first = enqueue(pull, in: handler)
+        try await waitForRequest(pull, in: handler)
+        try #require(reviews == 1)
+        #expect(prompts == 0)
+        let approve = Task { try await handler.approveRequests([pull], duration: .fiveMinutes) }
+        try await waitUntil { finish != nil }
+        let concurrent = request(target: login())
+        let second = enqueue(concurrent, in: handler)
+        try await waitForRequest(concurrent, in: handler)
+        finish?.resume(returning: true)
+        try await approve.value
+        let ssh = try await first.value
+        #expect(try await second.value.id == ssh.id)
+        #expect(handler.reviewID == nil)
+
+        let commit = request()
+        let third = enqueue(commit, in: handler)
+        try await waitForRequest(commit, in: handler)
+        #expect(reviews == 2)
+        #expect(prompts == 1)
+        try await handler.approveRequests([commit], duration: .fiveMinutes)
+        let git = try await third.value
+        #expect(git.id != ssh.id)
+        #expect(try await handler.authenticatedContext(for: request(target: login())).id == ssh.id)
+        #expect(try await handler.authenticatedContext(for: request()).id == git.id)
+        #expect(reviews == 2)
+        #expect(prompts == 2)
+    }
+
+    @Test func rememberChoicesOnlyForTheSameVerifiedUse() async throws {
+        let handler = AuthenticationHandler { _, _ in true }
+        handler.setPendingRequestHandler { _ in }
+        let loginRequest = request(target: login(), shellID: 11)
+        let suggested = try #require(handler.suggestedApproval(for: loginRequest))
+        #expect(suggested.scope.pid == 10)
+        #expect(suggested.duration == .fiveMinutes)
+        let first = enqueue(loginRequest, in: handler)
+        try await waitForRequest(loginRequest, in: handler)
+        let process = try #require(loginRequest.timedScopes.first { $0.pid == 11 })
+        try await handler.approveRequests([loginRequest], duration: .oneHour, scope: process)
+        handler.endApproval(try await first.value.id)
+
+        let git = request(shellID: 11)
+        #expect(handler.suggestedApproval(for: git)?.duration == .fiveMinutes)
+        let second = enqueue(git, in: handler)
+        try await waitForRequest(git, in: handler)
+        let chain = try #require(git.timedScopes.first { $0.caller == .verifiedChain })
+        try await handler.approveRequests([git], duration: .threeHours, scope: chain)
+        handler.endApproval(try await second.value.id)
+
+        let newShell = request(appID: 22, appStart: 44, target: login(), shellID: 23)
+        let restored = try #require(handler.suggestedApproval(for: newShell))
+        #expect(restored.duration == .oneHour)
+        #expect(restored.scope.pid == 23)
+        #expect(restored.scope.matches(newShell))
+        #expect(!restored.scope.matches(loginRequest))
+        let newGit = request(appID: 22, appStart: 44, shellID: 23)
+        #expect(handler.suggestedApproval(for: newGit)?.scope.caller == .verifiedChain)
+        #expect(handler.suggestedApproval(for: newGit)?.duration == .threeHours)
+        #expect(handler.suggestedApproval(for: request(target: login(user: "other"), shellID: 11))?.duration == .fiveMinutes)
+        #expect(handler.suggestedApproval(for: request(appHash: Data([7]), shellID: 11))?.scope.pid == 10)
+        #expect(handler.suggestedApproval(for: request(secret: AnySecret(TestSecret()), shellID: 11))?.scope.pid == 10)
+        #expect(handler.suggestedApproval(for: request(peerHash: nil)) == nil)
+        #expect(handler.activeApprovals.isEmpty)
+        let again = enqueue(newShell, in: handler)
+        try await waitForRequest(newShell, in: handler)
+        try await handler.approveRequests([newShell])
+        _ = try await again.value
+        #expect(handler.suggestedApproval(for: newShell)?.duration == .oneHour)
+    }
+
+    @Test func restoredDefaultsOnlySuggestFreshlyVerifiedCallers() throws {
+        let original = request(target: login(), shellID: 11)
+        let shell = try #require(original.timedScopes.first { $0.pid == 11 })
+        var defaults = ApprovalDefaults()
+        defaults.remember(scope: shell, duration: .oneHour, for: original)
+        let stored = try JSONEncoder().encode(defaults)
+        let restored = try JSONDecoder().decode(ApprovalDefaults.self, from: stored)
+        let alias = request(target: login(host: "alias.example.com"), shellID: 14)
+        #expect(restored.selection(for: alias)?.scope.pid == 14)
+        #expect(restored.selection(for: alias)?.duration == .oneHour)
+        let differentHost = request(target: login(hostKey: Data([4])), shellID: 14)
+        #expect(restored.selection(for: differentHost)?.duration == .fiveMinutes)
+        let missingStart = request(target: login(), shellID: 14, shellStart: nil)
+        #expect(restored.selection(for: missingStart)?.duration == .fiveMinutes)
+        #expect(restored.selection(for: missingStart)?.scope.pid == 10)
+        #expect(restored.selection(for: request(target: login(verified: false), shellID: 14)) == nil)
+    }
+
+    @Test func optOutSendsIndividualRequestsStraightToSystemAuthentication() async throws {
         var policies: [Bool] = []
-        let handler = AuthenticationHandler { context, biometrics in
+        let handler = AuthenticationHandler(reviewThreshold: { 2 }) { context, biometrics in
             policies.append(biometrics)
             #expect(context.laContext?.localizedReason.contains("example.com") == false)
             return true
@@ -481,7 +581,6 @@ private struct TestSecret: Secret {
     @Test func unverifiedRequestsCanOnlyBeApprovedIndividually() async throws {
         let handler = AuthenticationHandler { _, _ in true }
         handler.setPendingRequestHandler { _ in }
-        handler.toggleReview()
         let first = request(target: login(verified: false))
         let second = request(target: login(verified: false))
         let one = enqueue(first, in: handler)

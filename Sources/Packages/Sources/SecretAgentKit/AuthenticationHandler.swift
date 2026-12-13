@@ -110,6 +110,8 @@ public final class AuthenticationContext: AuthenticationContextProtocol {
     private var approvals: [UUID: ActiveApproval] = [:]
     private var currentAuthentication: AuthenticationContext?
     private var presentPendingAuth: ((UUID) -> Void)?
+    private let settingsStore: SettingsStore?
+    private var defaults: ApprovalDefaults
     private let reviewThreshold: () -> Int?
     private let evaluate: (AuthenticationContext, Bool) async throws -> Bool
     private let logger = Logger(subsystem: "com.maxgoedjen.secretive.secretagent", category: "AuthenticationHandler")
@@ -120,14 +122,18 @@ public final class AuthenticationContext: AuthenticationContextProtocol {
     public var isAuthenticating: Bool { currentAuthentication != nil }
 
     public convenience init(settingsStore: SettingsStore) {
-        self.init(reviewThreshold: {
-            settingsStore.multipleRequestScreenEnabled ? settingsStore.multipleRequestScreenCountThreshold : nil
-        }) { context, requireBiometrics in
+        self.init(settingsStore: settingsStore, reviewThreshold: { settingsStore.reviewThreshold }) { context, requireBiometrics in
             try await context.evaluate(requireBiometrics: requireBiometrics)
         }
     }
 
-    init(reviewThreshold: @escaping () -> Int? = { 2 }, evaluate: @escaping (AuthenticationContext, Bool) async throws -> Bool) {
+    init(
+        settingsStore: SettingsStore? = nil,
+        reviewThreshold: @escaping () -> Int? = { 1 },
+        evaluate: @escaping (AuthenticationContext, Bool) async throws -> Bool
+    ) {
+        self.settingsStore = settingsStore
+        self.defaults = settingsStore?[ApprovalDefaultsKey.self] ?? .init()
         self.reviewThreshold = reviewThreshold
         self.evaluate = evaluate
     }
@@ -150,6 +156,10 @@ public final class AuthenticationContext: AuthenticationContextProtocol {
 
     public var activeApprovals: [ActiveApproval] {
         approvals.values.filter { ContinuousClock.now < $0.deadline }.sorted { $0.deadline < $1.deadline }
+    }
+
+    public func suggestedApproval(for request: SignatureRequest) -> ApprovalSelection? {
+        defaults.selection(for: request)
     }
 
     func authenticatedContext(for request: SignatureRequest) async throws -> AuthenticationContext {
@@ -246,6 +256,12 @@ public final class AuthenticationContext: AuthenticationContextProtocol {
         }
 
         if let duration, let scope {
+            var updated = defaults
+            updated.remember(scope: scope, duration: duration, for: first)
+            if updated != defaults {
+                defaults = updated
+                settingsStore?[ApprovalDefaultsKey.self] = updated
+            }
             let seconds = duration.rawValue
             let deadline = ContinuousClock.now + .seconds(seconds)
             let reusable = AuthenticationContext(authenticated: context, scope: scope, until: deadline)

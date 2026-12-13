@@ -16,7 +16,7 @@ import SecretKit
 
     private var state: [ObjectIdentifier: UUID] = [:]
 
-    subscript<SettingsKeyType: SettingsKey>(_ key: SettingsKeyType.Type) -> SettingsKeyType.Value {
+    package subscript<SettingsKeyType: SettingsKey>(_ key: SettingsKeyType.Type) -> SettingsKeyType.Value {
         get {
             _ = state[ObjectIdentifier(key)]
             #if SECRETIVE_LOCAL

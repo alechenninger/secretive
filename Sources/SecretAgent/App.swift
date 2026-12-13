@@ -44,17 +44,25 @@ struct SecretAgent: AgentLifecycle {
     private let publicKeyFileStoreController = PublicKeyFileStoreController(publicKeysURL: URL.publicKeyDirectory, certificatesURL: URL.certificatesDirectory)
 
     @Environment(\.openWindow) var openWindow
+    @Environment(\.settingsStore) private var settingsStore
 
     private static let logger = Logger(subsystem: "com.maxgoedjen.secretive.secretagent", category: "App")
     @SceneBuilder var body: some Scene {
         MenuBarExtra {
-            if authenticationHandler.reviewNextRequest {
+            if let id = authenticationHandler.reviewID {
+                Button("Show Pending Requests…") {
+                    openWindow(value: PendingRequestsViewIdentifier(id: id))
+                }
+            } else if settingsStore.reviewBeforeAuthentication {
+                if authenticationHandler.activeApprovals.isEmpty {
+                    Text("No active approvals")
+                }
+            } else if authenticationHandler.reviewNextRequest {
                 Button("Cancel Review of Next Request") { authenticationHandler.toggleReview() }
             } else {
                 Button(authenticationHandler.hasPendingRequests ? "Review Pending Requests…" : "Review Next Request…") {
                     authenticationHandler.toggleReview()
                 }
-                .disabled(authenticationHandler.reviewID != nil)
             }
             ForEach(authenticationHandler.activeApprovals) { approval in
                 Section {

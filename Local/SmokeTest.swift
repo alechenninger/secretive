@@ -47,9 +47,13 @@ enum SmokeTest {
             try certificates.update(certificate: record)
             settings.multipleRequestScreenCountThreshold = 6
             settings.multipleRequestScreenCountThreshold = 7
+            precondition(settings.reviewBeforeAuthentication)
+            settings.reviewBeforeAuthentication = false
             print("Created and renamed P-384 key")
         case "verify":
             precondition(settings.multipleRequestScreenCountThreshold == 7)
+            precondition(!settings.reviewBeforeAuthentication)
+            settings.reviewBeforeAuthentication = true
             precondition(certificates.certificates.map { $0.name } == ["renamed"])
             try certificates.delete(certificate: certificates.certificates[0])
             precondition(certificates.certificates.isEmpty)
@@ -98,13 +102,14 @@ enum SmokeTest {
                 try await store.delete(secret: key)
             }
             precondition(store.secrets.isEmpty)
-            let query: [CFString: Any] = [
-                kSecClass: kSecClassGenericPassword, kSecUseDataProtectionKeychain: false,
-                kSecAttrService: "local.secretive.test.Host.settings",
-                kSecAttrAccount: "MultipleRequestScreenCountThresholdSettingsKey"
-            ]
-            let result = SecItemDelete(query as CFDictionary)
-            precondition(result == errSecSuccess || result == errSecItemNotFound)
+            for account in ["MultipleRequestScreenCountThresholdSettingsKey", "ReviewBeforeAuthenticationSettingsKey"] {
+                let query: [CFString: Any] = [
+                    kSecClass: kSecClassGenericPassword, kSecUseDataProtectionKeychain: false,
+                    kSecAttrService: "local.secretive.test.Host.settings", kSecAttrAccount: account
+                ]
+                let result = SecItemDelete(query as CFDictionary)
+                precondition(result == errSecSuccess || result == errSecItemNotFound)
+            }
         default:
             fatalError("Missing smoke test step")
         }
@@ -123,24 +128,28 @@ enum SmokeTest {
         let key = store.secrets.first { $0.authenticationRequirement == .presenceRequired }!
         let request = SSHAgent.Request.signRequest(.init(
             keyBlob: OpenSSHPublicKeyWriter().data(secret: key),
-            dataToSign: .init(raw: Data(), decoded: nil)
+            dataToSign: .init(raw: Data(), decoded: .sshSig(.init(namespace: "git", hashAlgorithm: "sha512", hash: Data())))
         ))
+        let hash = Data([1])
         let origin = SigningRequestProvenance(root: .init(pid: getpid(), processName: "SmokeTest",
-            appName: nil, iconURL: nil, path: "", validSignature: false, parentPID: nil))
+            appName: "SmokeTest", iconURL: nil, path: CommandLine.arguments[0], validSignature: true,
+            parentPID: nil, codeHash: hash, startTime: 1), peerCodeHash: hash)
         let other = NSWindow(contentRect: .init(x: 100, y: 100, width: 200, height: 100),
                              styleMask: [.titled], backing: .buffered, defer: false)
-        let review = NSWindow(contentRect: .init(x: 100, y: 100, width: 680, height: 270),
+        let review = NSWindow(contentRect: .init(x: 100, y: 100, width: 620, height: 460),
                               styleMask: [.titled], backing: .buffered, defer: false)
         handler.setPendingRequestHandler { id in
+            guard let first = handler.requestGroups.first?.first,
+                  let suggestion = handler.suggestedApproval(for: first),
+                  suggestion.scope.pid == getpid(), suggestion.duration == .fiveMinutes else { exit(1) }
             other.makeKeyAndOrderFront(nil)
             review.orderBack(nil)
             review.contentView = NSHostingView(rootView: PendingRequestsView(authenticationHandler: handler, reviewID: id))
         }
-        handler.toggleReview()
         Task {
             _ = await agent.handle(request: request, provenance: origin, hosts: nil)
             guard review.isKeyWindow, review.defaultButtonCell == nil else { exit(1) }
-            print("Verified review window focus without a default approval button")
+            print("Verified automatic review, initial scope, focus and no default approval button")
             exit(0)
         }
         _ = NotificationCenter.default.addObserver(forName: NSWindow.didBecomeKeyNotification, object: review, queue: .main) { _ in

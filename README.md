@@ -23,19 +23,21 @@ If your Mac has a Secure Enclave, it also has support for strong access controls
 
 ### Approving repeated requests
 
-For a single request, authenticate as usual. Before a series of SSH connections or a Git rebase, choose **Review Next Request…** from the menu bar lock. Run your command, then choose **Allow Matching…** in the review window. Check the key and signing details, select **Caller** and **Duration**, then choose **Authenticate**. You can also choose **Review Pending Requests…** while a request is waiting.
+Run your command. When a key needs authentication, Secretive opens the review window automatically. Check the key and signing details, adjust **Caller** and **Duration** if needed, then choose **Authenticate**. Complete the macOS prompt once. Matching requests, including ones already waiting, can then proceed without another prompt until the approval expires.
+
+The initial selection is the current app instance for five minutes. Secretive remembers your last confirmed caller and duration separately for SSH and Git. It suggests them again only for the same key, verified executable chain and destination or signing namespace. A saved choice always requires fresh confirmation after the approval ends. **Allow Once** and **Allow Batch Once** leave these defaults unchanged.
 
 Each approval covers one key and the same chain of signed executables. Hover over **Verified chain** to inspect the executable paths.
 
 - **This app instance** is the default. It can include multiple terminal tabs in that running app.
-- Choose a specific process such as `bash` or `zsh` to limit approval to that shell session, or a running `git` process to restrict it to one operation. If a batch spans several shells, select an individual request to choose its shell.
+- Choose a specific process such as `bash` or `zsh` to limit approval to that shell session, or a running `git` process to restrict it to one operation. If a batch spans several shells, choosing one shell leaves the others pending.
 - **Verified chain across launches** includes matching pending requests and other instances of the calling app, even after it restarts. Every executable path and code signature must still match. The approval expires after the selected duration or when the Secretive agent quits.
 
-SSH logins must also match the username and verified server key, including aliases that share that key. Git signing covers the `git` namespace across repositories within the selected scope. If **Allow Matching…** is disabled, the review window explains why. You can still review and approve one request at a time.
+SSH logins must also match the username and verified server key, including aliases that share that key. Git signing covers the `git` namespace across repositories within the selected scope. SSH login and Git signing require separate approvals. If a request is ineligible for timed approval, the review window explains why and offers one-time approval.
 
 Timed approvals are available for Secure Enclave keys. Smart cards can still approve individual requests or a matching batch once, so the card can ask for its PIN.
 
-The menu bar lock shows active approvals, signature counts, and expiration times. Choose **End Now** to revoke an approval early.
+The menu bar lock shows active approvals, signature counts, and expiration times. Choose **End Now** to revoke an approval early. To go directly to macOS authentication for individual requests, turn off **Review before authentication** in **Settings → Agent**. You can then choose **Review Next Request…** from the lock menu to review a particular command.
 
 ### Notifications
 

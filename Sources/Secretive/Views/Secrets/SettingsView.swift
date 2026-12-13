@@ -25,16 +25,22 @@ struct SettingsView: View {
                 EmptyView()
             case .agent:
                 Form {
-                    Section(.settingsMultipleAuthenticationSectionTitle) {
-                        Toggle(isOn: $settingsStore.multipleRequestScreenEnabled) {
-                            Text(.settingsMultipleAuthenticationEnabledLabel)
+                    Section("Request review") {
+                        Toggle("Review before authentication", isOn: $settingsStore.reviewBeforeAuthentication)
+                        Text("Choose a caller and duration before macOS asks you to authenticate. Matching requests reuse the approval until it expires.")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                        #if !SECRETIVE_LOCAL
+                        Toggle(isOn: $settingsStore.showDockItemWithPendingRequestsScreen) {
+                            Text(.settingsMultipleAuthenticationShowsDockIconLabel)
                         }
-                        Group {
-                            #if !SECRETIVE_LOCAL
-                            Toggle(isOn: $settingsStore.showDockItemWithPendingRequestsScreen) {
-                                Text(.settingsMultipleAuthenticationShowsDockIconLabel)
+                        #endif
+                    }
+                    if !settingsStore.reviewBeforeAuthentication {
+                        Section(.settingsMultipleAuthenticationSectionTitle) {
+                            Toggle(isOn: $settingsStore.multipleRequestScreenEnabled) {
+                                Text(.settingsMultipleAuthenticationEnabledLabel)
                             }
-                            #endif
                             // Value binding here is a hack to get around annoying Stepper behavior where it
                             // won't draw the number of any non-floating point value (ie, ints)
                             Stepper(.settingsMultipleAuthenticationThresholdLabel, value: .init(get: {
@@ -42,8 +48,8 @@ struct SettingsView: View {
                             }, set: { newValue in
                                 settingsStore.multipleRequestScreenCountThreshold = Int(newValue)
                             }), in: 2...100, format: .number)
+                            .disabled(!settingsStore.multipleRequestScreenEnabled)
                         }
-                        .disabled(!settingsStore.multipleRequestScreenEnabled)
                     }
                 }
             }

@@ -188,7 +188,7 @@ import CertificateKit
             path: "/Applications/Code", validSignature: true, parentPID: 1, codeHash: Data([1]), startTime: 20)
         let provenance = SigningRequestProvenance(root: caller, peerCodeHash: caller.codeHash)
         var prompts = 0
-        let handler = AuthenticationHandler { _, _ in
+        let handler = AuthenticationHandler(reviewThreshold: { 2 }) { _, _ in
             prompts += 1
             return true
         }

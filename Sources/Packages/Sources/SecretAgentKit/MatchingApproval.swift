@@ -1,8 +1,9 @@
 import CryptoKit
 import Foundation
 import SecretKit
+import SettingsKit
 
-public enum ApprovalDuration: Int, CaseIterable, Hashable, Sendable {
+public enum ApprovalDuration: Int, CaseIterable, Codable, Hashable, Sendable {
     case fiveMinutes = 300
     case oneHour = 3600
     case threeHours = 10800
@@ -10,6 +11,11 @@ public enum ApprovalDuration: Int, CaseIterable, Hashable, Sendable {
     public var description: String {
         Duration.seconds(rawValue).formatted(.units(allowed: [.hours, .minutes], width: .wide))
     }
+}
+
+public struct ApprovalSelection: Sendable {
+    public var scope: TimedApprovalScope
+    public var duration: ApprovalDuration
 }
 
 /// The caller choice only controls which process instances must match.
@@ -59,7 +65,7 @@ public struct TimedApprovalScope: Hashable, Sendable {
 }
 
 extension SignatureRequest {
-    /// The app instance stays first so the broader option always requires explicit selection.
+    /// The app instance is the fallback when no saved choice applies.
     public var timedScopes: [TimedApprovalScope] {
         guard let matching = matchingScope, matching.supportsTimedApprovals else { return [] }
         let origin = provenance.origin
@@ -72,6 +78,82 @@ extension SignatureRequest {
         }
         options.append(.init(name: origin.displayName, caller: .verifiedChain, matching: matching))
         return options
+    }
+}
+
+struct ApprovalDefaultsKey: SettingsStore.SettingsKey {
+    static let defaultValue = ApprovalDefaults()
+}
+
+/// Keep only the last confirmed choice for each purpose. A preference can
+/// preselect a current caller, but it can never answer a request.
+struct ApprovalDefaults: Codable, Equatable, Sendable {
+    private struct Choice: Codable, Equatable, Sendable {
+        enum Caller: Codable, Equatable, Sendable {
+            case app
+            case process(position: Int)
+            case verifiedChain
+
+            init(_ scope: TimedApprovalScope) {
+                switch scope.caller {
+                case .app: self = .app
+                case .process(_, _, let position): self = .process(position: position)
+                case .verifiedChain: self = .verifiedChain
+                }
+            }
+        }
+
+        let fingerprint: Data
+        let caller: Caller
+        let duration: ApprovalDuration
+    }
+
+    private var ssh: Choice?
+    private var git: Choice?
+
+    func selection(for request: SignatureRequest) -> ApprovalSelection? {
+        let scopes = request.timedScopes
+        guard let app = scopes.first else { return nil }
+        let choice = switch request.target {
+        case .connection: ssh
+        case .signature: git
+        case nil: nil as Choice?
+        }
+        guard let choice, choice.fingerprint == fingerprint(for: request),
+              let scope = scopes.first(where: { Choice.Caller($0) == choice.caller }) else {
+            return ApprovalSelection(scope: app, duration: .fiveMinutes)
+        }
+        return ApprovalSelection(scope: scope, duration: choice.duration)
+    }
+
+    mutating func remember(scope: TimedApprovalScope, duration: ApprovalDuration, for request: SignatureRequest) {
+        guard scope.matches(request), let fingerprint = fingerprint(for: request) else { return }
+        let choice = Choice(fingerprint: fingerprint, caller: .init(scope), duration: duration)
+        switch request.target {
+        case .connection: ssh = choice
+        case .signature: git = choice
+        case nil: break
+        }
+    }
+
+    /// The digest binds the preference to a key, use and ordered executable
+    /// chain without recording usernames, paths, PIDs or authentication data.
+    private func fingerprint(for request: SignatureRequest) -> Data? {
+        var fields = [request.secret.publicKey]
+        switch request.target {
+        case .connection(let login):
+            fields += [Data(login.username.utf8), login.hostKey]
+        case .signature(let signature):
+            fields.append(Data(signature.namespace.utf8))
+        case nil:
+            return nil
+        }
+        for process in request.provenance.chain {
+            guard let hash = process.codeHash else { return nil }
+            fields += [Data(process.path.utf8), hash]
+        }
+        guard let encoded = try? JSONEncoder().encode(fields) else { return nil }
+        return Data(SHA256.hash(data: encoded))
     }
 }
 
