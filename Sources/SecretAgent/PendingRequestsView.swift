@@ -9,6 +9,7 @@ struct PendingRequestsView: View {
 
     let authenticationHandler: AuthenticationHandler
     let reviewID: UUID
+    let focus: ReviewFocus
     @Environment(\.dismissWindow) private var dismiss
     @Environment(\.settingsStore) private var settingsStore
 
@@ -32,10 +33,18 @@ struct PendingRequestsView: View {
         .frame(minWidth: 620, maxHeight: 600)
         .fixedSize(horizontal: false, vertical: true)
         .background {
-            ReviewWindowFocus { authenticationHandler.reviewID == reviewID }
+            ReviewWindowFocus(focus: focus) { authenticationHandler.reviewID == reviewID }
         }
         .onChange(of: authenticationHandler.reviewID, initial: true) { _, current in
-            if current != reviewID { dismiss() }
+            if current != reviewID {
+                focus.finish(reviewID)
+                dismiss()
+            }
+        }
+        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didActivateApplicationNotification)) { note in
+            if let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication {
+                focus.activated(app, during: reviewID)
+            }
         }
         .onAppear {
             #if !SECRETIVE_LOCAL
@@ -47,6 +56,7 @@ struct PendingRequestsView: View {
             #endif
         }
         .onDisappear {
+            focus.finish(reviewID)
             authenticationHandler.closeReview(reviewID)
             #if !SECRETIVE_LOCAL
             guard settingsStore.showDockItemWithPendingRequestsScreen else { return }
@@ -57,13 +67,49 @@ struct PendingRequestsView: View {
     }
 }
 
+/// Capture the user's app before SwiftUI opens the window. The process asking
+/// for a signature may be a background job in an entirely different app.
+@MainActor final class ReviewFocus {
+    weak var window: NSWindow?
+    private var reviewID: UUID?
+    private var previous: NSRunningApplication?
+
+    func begin(_ id: UUID) {
+        reviewID = id
+        window = nil
+        let app = NSWorkspace.shared.frontmostApplication
+        previous = app == .current ? nil : app
+    }
+
+    func activated(_ app: NSRunningApplication, during id: UUID) {
+        // Ignore transient system agents such as the authentication panel.
+        guard reviewID == id, window != nil, app != .current, app.activationPolicy == .regular else { return }
+        previous = nil
+    }
+
+    func finish(_ id: UUID) {
+        guard reviewID == id else { return }
+        defer {
+            reviewID = nil
+            previous = nil
+            window = nil
+        }
+        guard let previous, !previous.isTerminated, !previous.isHidden,
+              NSApp.isActive, let window, window.isKeyWindow else { return }
+        NSApp.yieldActivation(to: previous)
+        previous.activate(options: [])
+    }
+}
+
 /// SwiftUI may call onAppear before the review has a window. Bring forward
 /// just this window once, after attachment, even if another app was active.
 private struct ReviewWindowFocus: NSViewRepresentable {
+    let focus: ReviewFocus
     let isCurrent: () -> Bool
 
     func makeNSView(context: Context) -> FocusView {
         let view = FocusView()
+        view.focus = focus
         view.isCurrent = isCurrent
         return view
     }
@@ -71,6 +117,7 @@ private struct ReviewWindowFocus: NSViewRepresentable {
     func updateNSView(_ nsView: FocusView, context: Context) {}
 
     final class FocusView: NSView {
+        weak var focus: ReviewFocus?
         var isCurrent: (() -> Bool)?
 
         override func viewDidMoveToWindow() {
@@ -78,6 +125,7 @@ private struct ReviewWindowFocus: NSViewRepresentable {
             Task { @MainActor [weak self] in
                 guard let self, self.isCurrent?() == true, let window = unsafe self.window else { return }
                 self.isCurrent = nil
+                self.focus?.window = window
                 window.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary, .canJoinAllApplications]
                 NSApp.activate()
                 window.makeKeyAndOrderFront(nil)

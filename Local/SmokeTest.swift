@@ -24,6 +24,16 @@ enum SmokeTest {
             try await verifyCaller(shellPath: CommandLine.arguments[1])
             return
         }
+        if CommandLine.arguments.last == "stage-legacy" {
+            try stageLegacyRecords()
+            return
+        }
+        if CommandLine.arguments.last == "cleanup" {
+            for collection in ["archive", "keys", "settings", "certificates"] {
+                removeTestRecords(collection)
+            }
+            return
+        }
         let store = SecureEnclaveSecretKit.SecureEnclave.Store()
         let settings = SettingsStore()
         let certificates = CertificateStore()
@@ -50,6 +60,17 @@ enum SmokeTest {
             precondition(settings.reviewBeforeAuthentication)
             settings.reviewBeforeAuthentication = false
             print("Created and renamed P-384 key")
+        case "migrate":
+            let archive = try readTestArchive()
+            precondition(store.loadError == nil && store.secrets.count == policies.count)
+            precondition(archive.keys.count == policies.count && archive.certificates.count == 1 && archive.settings.count == 2)
+            for (collection, rows) in archive.collections {
+                for (id, data) in rows {
+                    let original = try testRecord(collection, account: id)
+                    precondition(data == original)
+                }
+            }
+            print("Verified complete migration and preserved original Keychain records")
         case "verify":
             precondition(settings.multipleRequestScreenCountThreshold == 7)
             precondition(!settings.reviewBeforeAuthentication)
@@ -85,6 +106,16 @@ enum SmokeTest {
                 fatalError("Unexpected SSH agent request")
             }
             print("Verified SSH parser XPC round trip")
+        case "check-deletion":
+            precondition(store.loadError == nil && store.secrets.count == policies.count)
+            precondition(settings.reviewBeforeAuthentication && certificates.certificates.isEmpty)
+            for key in store.secrets { try await store.delete(secret: key) }
+            let archive = try readTestArchive()
+            precondition(store.secrets.isEmpty && archive.keys.isEmpty && archive.certificates.isEmpty)
+            for collection in ["keys", "certificates"] {
+                precondition(SecItemCopyMatching(testQuery(collection) as CFDictionary, nil) == errSecItemNotFound)
+            }
+            print("Verified deliberate deletions remove both the active and original records")
         case "serve":
             let stores = SecretStoreList()
             stores.add(store: store)
@@ -94,25 +125,62 @@ enum SmokeTest {
             let line = OpenSSHPublicKeyWriter().openSSHString(secret: key)
             try FileHandle.standardOutput.write(contentsOf: Data((URL.socketPath + "\n" + line + "\n").utf8))
             await SecretAgent.serve(agent, on: socket)
-        case "cleanup":
-            for cert in certificates.certificates {
-                try certificates.delete(certificate: cert)
-            }
-            for key in store.secrets {
-                try await store.delete(secret: key)
-            }
-            precondition(store.secrets.isEmpty)
-            for account in ["MultipleRequestScreenCountThresholdSettingsKey", "ReviewBeforeAuthenticationSettingsKey"] {
-                let query: [CFString: Any] = [
-                    kSecClass: kSecClassGenericPassword, kSecUseDataProtectionKeychain: false,
-                    kSecAttrService: "local.secretive.test.Host.settings", kSecAttrAccount: account
-                ]
-                let result = SecItemDelete(query as CFDictionary)
-                precondition(result == errSecSuccess || result == errSecItemNotFound)
-            }
         default:
             fatalError("Missing smoke test step")
         }
+    }
+
+    private struct TestArchive: Decodable {
+        let version: Int
+        let keys: [String: Data]
+        let settings: [String: Data]
+        let certificates: [String: Data]
+        var collections: [String: [String: Data]] {
+            ["keys": keys, "settings": settings, "certificates": certificates]
+        }
+    }
+
+    /// Recreate the old per-account layout with genuine disposable Secure Enclave
+    /// tokens. The next process must migrate them before it can sign anything.
+    private static func stageLegacyRecords() throws {
+        let archive = try readTestArchive()
+        for (collection, rows) in archive.collections {
+            for (id, data) in rows {
+                var item = testQuery(collection)
+                item[kSecAttrAccount] = id
+                item[kSecValueData] = data
+                precondition(SecItemAdd(item as CFDictionary, nil) == errSecSuccess)
+            }
+        }
+        removeTestRecords("archive")
+    }
+
+    private static func readTestArchive() throws -> TestArchive {
+        let data = try testRecord("archive", account: "Secretive Local")
+        let archive = try PropertyListDecoder().decode(TestArchive.self, from: data)
+        precondition(archive.version == 1)
+        return archive
+    }
+
+    private static func testQuery(_ collection: String) -> [CFString: Any] {
+        [kSecClass: kSecClassGenericPassword, kSecUseDataProtectionKeychain: false,
+         kSecAttrService: "local.secretive.test.Host." + collection]
+    }
+
+    private static func testRecord(_ collection: String, account: String) throws -> Data {
+        var query = testQuery(collection)
+        query[kSecAttrAccount] = account
+        query[kSecReturnData] = true
+        var value: CFTypeRef?
+        let status = unsafe SecItemCopyMatching(query as CFDictionary, &value)
+        guard status == errSecSuccess, let data = value as? Data else { throw SecretKit.KeychainError(statusCode: status) }
+        return data
+    }
+
+    private static func removeTestRecords(_ collection: String) {
+        let result = SecItemDelete(testQuery(collection) as CFDictionary)
+        precondition(result == errSecSuccess || result == errSecItemNotFound)
+        if collection == "archive" { UserDefaults.standard.removeObject(forKey: "LocalKeychainArchiveCreated") }
     }
 
     /// Exercise the real review view behind another window, then disconnect
@@ -120,6 +188,8 @@ enum SmokeTest {
     @MainActor private static func verifyReviewWindow(
         store: SecureEnclaveSecretKit.SecureEnclave.Store, settings: SettingsStore, certificates: CertificateStore
     ) {
+        let previous = NSWorkspace.shared.frontmostApplication
+        let focus = ReviewFocus()
         let app = NSApplication.shared
         let handler = AuthenticationHandler(settingsStore: settings)
         let stores = SecretStoreList()
@@ -142,9 +212,10 @@ enum SmokeTest {
             guard let first = handler.requestGroups.first?.first,
                   let suggestion = handler.suggestedApproval(for: first),
                   suggestion.scope.pid == getpid(), suggestion.duration == .fiveMinutes else { exit(1) }
+            focus.begin(id)
             other.makeKeyAndOrderFront(nil)
             review.orderBack(nil)
-            let content = NSHostingController(rootView: PendingRequestsView(authenticationHandler: handler, reviewID: id))
+            let content = NSHostingController(rootView: PendingRequestsView(authenticationHandler: handler, reviewID: id, focus: focus))
             let available = review.contentLayoutRect.size
             let size = content.sizeThatFits(in: available)
             guard size.height > 0, size.height < available.height else {
@@ -163,8 +234,15 @@ enum SmokeTest {
             guard review.isKeyWindow, review.defaultButtonCell == nil,
                   let id = handler.reviewID, let remaining = handler.reviews.first,
                   remaining.waiting.isEmpty, !handler.hasPendingRequests else { exit(1) }
+            let restored = NSWorkspace.shared.notificationCenter.notifications(named: NSWorkspace.didActivateApplicationNotification)
             handler.closeReview(id)
             guard handler.reviewID == nil, handler.activeApprovals.isEmpty else { exit(1) }
+            if let previous, previous != NSRunningApplication.current {
+                for await event in restored {
+                    if event.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication == previous { break }
+                }
+                print("Verified focus returned to the previously active app")
+            }
             print("Verified automatic review, initial scope, focus, no default approval button and review after disconnect")
             exit(0)
         }
@@ -175,7 +253,7 @@ enum SmokeTest {
             }
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 5) {
-            print("Review did not receive keyboard focus", app.isActive, review.isVisible, review.isKeyWindow, handler.hasPendingRequests)
+            print("Review focus or restoration failed", app.isActive, review.isVisible, review.isKeyWindow, handler.hasPendingRequests)
             exit(1)
         }
         app.run()

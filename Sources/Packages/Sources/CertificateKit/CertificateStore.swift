@@ -9,7 +9,7 @@ import SecretKit
     public private(set) var certificates: [Certificate] = []
 
     #if SECRETIVE_LOCAL
-    private let localCertificates = LocalKeychain<Certificate>("certificates")
+    private let localCertificates = LocalKeychain<Certificate>(.certificates)
     #endif
 
     /// Initializes a Store.

@@ -41,6 +41,7 @@ struct SecretAgent: AgentLifecycle {
     #endif
     private let notifier = Notifier()
     private let authenticationHandler = AuthenticationHandler(settingsStore: EnvironmentValues._settingsStore)
+    @State private var reviewFocus = ReviewFocus()
     private let publicKeyFileStoreController = PublicKeyFileStoreController(publicKeysURL: URL.publicKeyDirectory, certificatesURL: URL.certificatesDirectory)
 
     @Environment(\.openWindow) var openWindow
@@ -85,6 +86,7 @@ struct SecretAgent: AgentLifecycle {
                 .accessibilityLabel("Secretive approvals")
                 .task {
                     authenticationHandler.setPendingRequestHandler { id in
+                        reviewFocus.begin(id)
                         openWindow(value: PendingRequestsViewIdentifier(id: id))
                     }
                     let socketController = SocketController(path: URL.socketPath)
@@ -100,13 +102,19 @@ struct SecretAgent: AgentLifecycle {
                     await Self.serve(agent, on: socketController)
                 }
                 .task {
+                    #if SECRETIVE_LOCAL
+                    // A failed Keychain load must not prune the user's public files.
+                    guard EnvironmentValues.localStore.loadError == nil else { return }
+                    #endif
                     try? publicKeyFileStoreController.generatePublicKeys(for: storeList.allSecrets, clear: true)
                     for await _ in NotificationCenter.default.notifications(named: .secretStoreReloaded) {
                         try? publicKeyFileStoreController.generatePublicKeys(for: storeList.allSecrets, clear: true)
                     }
                 }
                 .task {
-                    #if !SECRETIVE_LOCAL
+                    #if SECRETIVE_LOCAL
+                    guard EnvironmentValues.localStore.loadError == nil else { return }
+                    #else
                     let certsMigrator = CertificateMigrator(homeDirectory: URL.homeDirectory, certificateStore: certificateStore)
                     try? certsMigrator.migrate()
                     #endif
@@ -133,7 +141,7 @@ struct SecretAgent: AgentLifecycle {
         }
         WindowGroup(for: PendingRequestsViewIdentifier.self) { identifier in
             if let review = identifier.wrappedValue {
-                PendingRequestsView(authenticationHandler: authenticationHandler, reviewID: review.id)
+                PendingRequestsView(authenticationHandler: authenticationHandler, reviewID: review.id, focus: reviewFocus)
             }
         }
         .windowStyle(.hiddenTitleBar)

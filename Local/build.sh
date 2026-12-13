@@ -46,12 +46,16 @@ if [[ "$base" == local.secretive.test ]]; then
     exe="$app/Contents/MacOS/Secretive"
     "$exe" "$HOME" check-location
     trap '"$exe" cleanup' EXIT
+    "$exe" cleanup
     "$exe" "$1" create
+    "$exe" stage-legacy
+    "$exe" "$1" migrate
     "$exe" "$1" verify
     if [[ "$1" == --test ]]; then
         "$exe" check-review
     fi
     /usr/bin/python3 Local/sign.py "$exe"
+    "$exe" "$1" check-deletion
 elif [[ ${1:-} == --install ]]; then
     dest="$HOME/Applications/Secretive Local.app"
     mkdir -p "$HOME/Applications"

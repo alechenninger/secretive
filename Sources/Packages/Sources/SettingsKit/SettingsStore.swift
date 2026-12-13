@@ -20,7 +20,7 @@ import SecretKit
         get {
             _ = state[ObjectIdentifier(key)]
             #if SECRETIVE_LOCAL
-            let records = LocalKeychain<SettingValue<SettingsKeyType.Value>>("settings")
+            let records = LocalKeychain<SettingValue<SettingsKeyType.Value>>(.settings)
             return (try? records.read(String(describing: key)).value) ?? SettingsKeyType.defaultValue
             #else
             let queryAttributes = KeychainDictionary([
@@ -43,7 +43,7 @@ import SecretKit
         set {
             do {
                 #if SECRETIVE_LOCAL
-                let records = LocalKeychain<SettingValue<SettingsKeyType.Value>>("settings")
+                let records = LocalKeychain<SettingValue<SettingsKeyType.Value>>(.settings)
                 let id = String(describing: key)
                 do {
                     try records.add(SettingValue(value: newValue), id: id)

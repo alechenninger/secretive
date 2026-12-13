@@ -25,7 +25,7 @@ extension SecureEnclave {
             let attributes: Attributes
             let token: Data
         }
-        private let localKeys = LocalKeychain<LocalKey>("keys")
+        private let localKeys = LocalKeychain<LocalKey>(.keys)
         @MainActor public private(set) var loadError: String?
         #endif
 
