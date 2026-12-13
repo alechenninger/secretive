@@ -13,22 +13,29 @@ import SecretAgentKit
 
 @main
 enum SmokeTest {
+    private enum ReviewScenario: String {
+        case disconnect = "check-review"
+        case switchApp = "check-switch"
+        case prompt = "check-prompt"
+    }
+
     @MainActor static func main() async throws {
         precondition(Bundle.main.bundleIdentifier == "local.secretive.test.Host")
-        if CommandLine.arguments.last == "check-location" {
+        let step = CommandLine.arguments.last ?? ""
+        if step == "check-location" {
             verifyApplicationDirectories()
             return
         }
         precondition(URL.socketPath == URL.homeDirectory.appending(component: "socket.ssh").path())
-        if CommandLine.arguments.last == "check-caller" {
+        if step == "check-caller" {
             try await verifyCaller(shellPath: CommandLine.arguments[1])
             return
         }
-        if CommandLine.arguments.last == "stage-legacy" {
+        if step == "stage-legacy" {
             try stageLegacyRecords()
             return
         }
-        if CommandLine.arguments.last == "cleanup" {
+        if step == "cleanup" {
             for collection in ["archive", "keys", "settings", "certificates"] {
                 removeTestRecords(collection)
             }
@@ -39,9 +46,11 @@ enum SmokeTest {
         let certificates = CertificateStore()
         var policies: [AuthenticationRequirement] = [.notRequiredAfterFirstUnlock]
         if !CommandLine.arguments.contains("--test-locked") { policies.append(.presenceRequired) }
-        switch CommandLine.arguments.last {
-        case "check-review":
-            verifyReviewWindow(store: store, settings: settings, certificates: certificates)
+        if let scenario = ReviewScenario(rawValue: step) {
+            verifyReviewWindow(store: store, settings: settings, certificates: certificates, scenario: scenario)
+            return
+        }
+        switch step {
         case "create":
             precondition(store.secrets.isEmpty)
             for policy in policies {
@@ -183,12 +192,16 @@ enum SmokeTest {
         if collection == "archive" { UserDefaults.standard.removeObject(forKey: "LocalKeychainArchiveCreated") }
     }
 
-    /// Exercise the real review view behind another window, then disconnect
-    /// the disposable client without attempting user authentication.
+    /// Exercise the real review view behind another window, including when
+    /// the client disconnects or another process takes keyboard focus.
     @MainActor private static func verifyReviewWindow(
-        store: SecureEnclaveSecretKit.SecureEnclave.Store, settings: SettingsStore, certificates: CertificateStore
+        store: SecureEnclaveSecretKit.SecureEnclave.Store, settings: SettingsStore, certificates: CertificateStore,
+        scenario: ReviewScenario
     ) {
-        let previous = NSWorkspace.shared.frontmostApplication
+        guard let previous = NSWorkspace.shared.frontmostApplication, previous != .current else {
+            print("A foreground app is required to test focus restoration")
+            exit(1)
+        }
         let focus = ReviewFocus()
         let app = NSApplication.shared
         let handler = AuthenticationHandler(settingsStore: settings)
@@ -226,34 +239,62 @@ enum SmokeTest {
             review.contentViewController = content
             print("Single Git review fits in", size)
         }
+        let ready = NotificationCenter.default.notifications(named: NSWindow.didBecomeKeyNotification, object: review)
         let client = Task {
             _ = await agent.handle(request: request, provenance: origin, hosts: nil)
         }
         Task {
-            await client.value
-            guard review.isKeyWindow, review.defaultButtonCell == nil,
-                  let id = handler.reviewID, let remaining = handler.reviews.first,
-                  remaining.waiting.isEmpty, !handler.hasPendingRequests else { exit(1) }
+            for await _ in ready where review.isKeyWindow && app.isActive { break }
+            guard let id = handler.reviewID, let first = handler.reviews.first?.reference,
+                  focus.window === review, review.defaultButtonCell == nil, review.isVisible else {
+                print("Review did not start with the expected window and controls", scenario, focus.window === review)
+                exit(1)
+            }
             let restored = NSWorkspace.shared.notificationCenter.notifications(named: NSWorkspace.didActivateApplicationNotification)
-            handler.closeReview(id)
-            guard handler.reviewID == nil, handler.activeApprovals.isEmpty else { exit(1) }
-            if let previous, previous != NSRunningApplication.current {
+            switch scenario {
+            case .prompt:
+                let resigned = NotificationCenter.default.notifications(named: NSApplication.didResignActiveNotification)
+                Task { try? await handler.approveRequests([first]) }
+                for await _ in resigned { break }
+                guard handler.isAuthenticating, !app.isActive else { exit(1) }
+                print("Authentication panel took focus from the review")
+            case .switchApp:
+                // Switch apps while the request is still open. The coordinator
+                // must relinquish the review before we dismiss its window.
+                app.yieldActivation(to: previous)
+                previous.activate(options: [])
                 for await event in restored {
                     if event.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication == previous { break }
                 }
-                print("Verified focus returned to the previously active app")
+                guard focus.window == nil, handler.reviewID == id else {
+                    print("Unexpected focus after switch", focus.window === review, handler.reviewID == id,
+                          previous.activationPolicy.rawValue)
+                    exit(1)
+                }
+                handler.closeReview(id)
+                await client.value
+                print("Verified switching apps cancels focus restoration")
+                exit(0)
+            case .disconnect:
+                client.cancel()
+                await client.value
+                guard let remaining = handler.reviews.first, remaining.waiting.isEmpty,
+                      !handler.hasPendingRequests else { exit(1) }
             }
-            print("Verified automatic review, initial scope, focus, no default approval button and review after disconnect")
+            handler.closeReview(id)
+            await client.value
+            guard handler.reviewID == nil, handler.activeApprovals.isEmpty else { exit(1) }
+            for await event in restored {
+                if event.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication == previous { break }
+            }
+            print("Verified focus returned to the previously active app")
+            print(scenario == .prompt ? "Verified focus after the native prompt" :
+                "Verified automatic review, initial scope, focus, no default approval button and review after disconnect")
             exit(0)
         }
-        _ = NotificationCenter.default.addObserver(forName: NSWindow.didBecomeKeyNotification, object: review, queue: .main) { _ in
-            MainActor.assumeIsolated {
-                guard handler.reviewID != nil, app.isActive, review.isVisible else { return }
-                client.cancel()
-            }
-        }
         DispatchQueue.main.asyncAfter(deadline: .now() + 5) {
-            print("Review focus or restoration failed", app.isActive, review.isVisible, review.isKeyWindow, handler.hasPendingRequests)
+            print("Review focus or restoration failed", scenario, app.isActive, review.isVisible,
+                  review.isKeyWindow, handler.hasPendingRequests)
             exit(1)
         }
         app.run()

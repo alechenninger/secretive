@@ -5,9 +5,9 @@ cd "$(dirname "$0")/.."
 export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
 base=local.secretive
 case "${1:-}" in
-    --test|--test-locked) base=local.secretive.test ;;
+    --test|--test-focus|--test-locked) base=local.secretive.test ;;
     --install|"") ;;
-    *) echo "Usage: Local/build.sh [--test|--test-locked|--install]" >&2; exit 2 ;;
+    *) echo "Usage: Local/build.sh [--test|--test-focus|--test-locked|--install]" >&2; exit 2 ;;
 esac
 
 work="$PWD/build/$base"
@@ -51,8 +51,12 @@ if [[ "$base" == local.secretive.test ]]; then
     "$exe" stage-legacy
     "$exe" "$1" migrate
     "$exe" "$1" verify
-    if [[ "$1" == --test ]]; then
+    if [[ "$1" != --test-locked ]]; then
         "$exe" check-review
+    fi
+    if [[ "$1" == --test-focus ]]; then
+        "$exe" check-switch
+        "$exe" check-prompt
     fi
     /usr/bin/python3 Local/sign.py "$exe"
     "$exe" "$1" check-deletion

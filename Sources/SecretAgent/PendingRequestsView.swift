@@ -1,4 +1,5 @@
 import ApplicationServices
+import Combine
 import SecretAgentKit
 import SecretKit
 import SettingsKit
@@ -41,11 +42,6 @@ struct PendingRequestsView: View {
                 dismiss()
             }
         }
-        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didActivateApplicationNotification)) { note in
-            if let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication {
-                focus.activated(app, during: reviewID)
-            }
-        }
         .onAppear {
             #if !SECRETIVE_LOCAL
             if settingsStore.showDockItemWithPendingRequestsScreen {
@@ -73,31 +69,65 @@ struct PendingRequestsView: View {
     weak var window: NSWindow?
     private var reviewID: UUID?
     private var previous: NSRunningApplication?
+    private var appChanges: AnyCancellable?
+    private var reactivation: AnyCancellable?
 
     func begin(_ id: UUID) {
+        reset()
+        guard let app = NSWorkspace.shared.frontmostApplication, app != .current else { return }
         reviewID = id
-        window = nil
-        let app = NSWorkspace.shared.frontmostApplication
-        previous = app == .current ? nil : app
-    }
+        previous = app
 
-    func activated(_ app: NSRunningApplication, during id: UUID) {
-        // Ignore transient system agents such as the authentication panel.
-        guard reviewID == id, window != nil, app != .current, app.activationPolicy == .regular else { return }
-        previous = nil
+        // Keep listening after SwiftUI dismisses the review. A switch to a
+        // regular app supersedes our handoff, even while the panel closes.
+        appChanges = NSWorkspace.shared.notificationCenter
+            .publisher(for: NSWorkspace.didActivateApplicationNotification)
+            .sink { [weak self] note in
+                guard let self, self.reviewID == id, self.window != nil || self.reactivation != nil,
+                      let active = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                      active != .current, active.activationPolicy == .regular else { return }
+                self.reset()
+            }
     }
 
     func finish(_ id: UUID) {
-        guard reviewID == id else { return }
-        defer {
-            reviewID = nil
-            previous = nil
-            window = nil
+        guard reviewID == id, reactivation == nil else { return }
+        guard let window else { return reset() }
+        if NSApp.isActive {
+            guard window.isKeyWindow || NSApp.keyWindow == nil else { return reset() }
+            return restore()
         }
-        guard let previous, !previous.isTerminated, !previous.isHidden,
-              NSApp.isActive, let window, window.isKeyWindow else { return }
-        NSApp.yieldActivation(to: previous)
-        previous.activate(options: [])
+
+        // LocalAuthentication can finish before macOS gives our app focus
+        // back. By then the review window may already have been destroyed.
+        // Expire the handoff if macOS doesn't come back promptly. A later
+        // manual activation of Secretive should stay in Secretive.
+        reactivation = NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)
+            .first()
+            .timeout(.seconds(2), scheduler: RunLoop.main)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                if self?.reviewID == id { self?.reset() }
+            } receiveValue: { [weak self] _ in
+                guard let self, self.reviewID == id else { return }
+                self.restore()
+            }
+    }
+
+    private func restore() {
+        let target = previous
+        reset()
+        guard NSApp.isActive, let target, !target.isTerminated, !target.isHidden else { return }
+        NSApp.yieldActivation(to: target)
+        target.activate(options: [])
+    }
+
+    private func reset() {
+        appChanges = nil
+        reactivation = nil
+        reviewID = nil
+        previous = nil
+        window = nil
     }
 }
 
