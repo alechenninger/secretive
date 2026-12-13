@@ -16,6 +16,15 @@ public enum ApprovalDuration: Int, CaseIterable, Codable, Hashable, Sendable {
 public struct ApprovalSelection: Sendable {
     public var scope: TimedApprovalScope
     public var duration: ApprovalDuration
+
+    /// Rows are numbered from the app down. Pinning a row includes its
+    /// ancestors, and allowing any instance releases it and its descendants.
+    public mutating func setPinned(_ pinned: Bool, at row: Int, for request: SignatureRequest) {
+        guard request.provenance.chain.indices.contains(row),
+              scope.matches(request), pinned != (row < scope.pinnedCount),
+              let next = request.timedScope(pinning: pinned ? row + 1 : row) else { return }
+        scope = next
+    }
 }
 
 /// The caller choice only controls which process instances must match.
@@ -27,39 +36,45 @@ public struct TimedApprovalScope: Hashable, Sendable {
         case verifiedChain
     }
 
-    public let name: String
-    public let caller: Caller
-    fileprivate let matching: MatchingApprovalScope
+    struct Instance: Hashable, Sendable {
+        let pid: Int32
+        let startTime: UInt64
 
-    public var pid: Int32? {
-        switch caller {
-        case .app(let pid), .process(let pid, _, _): pid
-        case .verifiedChain: nil
+        init?(_ process: SigningRequestProvenance.Process) {
+            guard process.pid > 1, let startTime = process.startTime else { return nil }
+            self.pid = process.pid
+            self.startTime = startTime
         }
+    }
+
+    public let name: String
+    let pinned: [Instance]
+    fileprivate let matching: MatchingApprovalScope
+    fileprivate let chainLength: Int
+
+    public var pinnedCount: Int { pinned.count }
+    public var pid: Int32? { pinned.last?.pid }
+
+    // Keep the existing preference format. Positions there are counted
+    // from the socket peer, while the tree starts at the app.
+    public var caller: Caller {
+        guard let last = pinned.last else { return .verifiedChain }
+        if pinned.count == 1 { return .app(pid: last.pid) }
+        return .process(pid: last.pid, startTime: last.startTime, position: chainLength - pinned.count)
     }
 
     public var description: String {
-        switch caller {
-        case .app(let pid):
-            String(localized: "This \(name) instance (PID \(String(pid)))")
-        case .process(let pid, _, _):
-            String(localized: "\(name) (PID \(String(pid)))")
-        case .verifiedChain:
-            String(localized: "Verified chain across \(name) launches")
+        if let pid {
+            return String(localized: "This \(name) instance (PID \(String(pid)))")
         }
+        return String(localized: "Any instance of \(name)")
     }
 
     public func matches(_ request: SignatureRequest) -> Bool {
-        switch caller {
-        case .app:
-            return matching.matches(request)
-        case .process(let pid, let startTime, let position):
-            guard matching.matches(request) else { return false }
-            // Matching scopes have identical executable chains, including length.
-            let process = request.provenance.chain[position]
-            return process.pid == pid && process.startTime == startTime
-        case .verifiedChain:
-            return matching.matchesAcrossInstances(request)
+        guard matching.matchesAcrossInstances(request) else { return false }
+        // Matching scopes have identical executable chains, including length.
+        return zip(pinned, request.provenance.chain.reversed()).allSatisfy { instance, process in
+            instance.pid == process.pid && instance.startTime == process.startTime
         }
     }
 }
@@ -67,17 +82,26 @@ public struct TimedApprovalScope: Hashable, Sendable {
 extension SignatureRequest {
     /// The app instance is the fallback when no saved choice applies.
     public var timedScopes: [TimedApprovalScope] {
-        guard let matching = matchingScope, matching.supportsTimedApprovals else { return [] }
-        let origin = provenance.origin
-        var options = [TimedApprovalScope(name: origin.displayName, caller: .app(pid: origin.pid), matching: matching)]
-        for position in provenance.chain.indices.dropLast().reversed() {
-            let process = provenance.chain[position]
-            guard process.pid > 1, let startTime = process.startTime else { continue }
-            let caller = TimedApprovalScope.Caller.process(pid: process.pid, startTime: startTime, position: position)
-            options.append(.init(name: process.displayName, caller: caller, matching: matching))
+        guard matchingScope?.supportsTimedApprovals == true else { return [] }
+        var options: [TimedApprovalScope] = []
+        for count in 1...provenance.chain.count {
+            // Never skip an unverifiable ancestor to pin a deeper process.
+            guard let scope = timedScope(pinning: count) else { break }
+            options.append(scope)
         }
-        options.append(.init(name: origin.displayName, caller: .verifiedChain, matching: matching))
+        if let any = timedScope(pinning: 0) { options.append(any) }
         return options
+    }
+
+    public func timedScope(pinning count: Int) -> TimedApprovalScope? {
+        let chain = provenance.chain
+        guard let matching = matchingScope, matching.supportsTimedApprovals,
+              (0...chain.count).contains(count) else { return nil }
+        let prefix = chain.reversed().prefix(count)
+        let instances = prefix.compactMap(TimedApprovalScope.Instance.init)
+        guard instances.count == count else { return nil }
+        return TimedApprovalScope(name: (prefix.last ?? provenance.origin).displayName,
+                                  pinned: instances, matching: matching, chainLength: chain.count)
     }
 }
 

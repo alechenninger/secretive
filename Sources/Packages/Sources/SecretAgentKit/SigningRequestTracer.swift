@@ -40,6 +40,12 @@ extension SigningRequestTracer {
         return unsafe info
     }
 
+    /// Recheck the process identity after the socket peer has gone away.
+    func startTime(for pid: Int32) -> UInt64? {
+        guard let info = unsafe pidAndNameInfo(from: pid) else { return nil }
+        return unsafe startTime(of: info)
+    }
+
     /// Generates a ``SecretKit.SigningRequestProvenance.Process`` from a provided process ID.
     /// - Parameter pid: The process ID to look up.
     /// - Returns: A ``SecretKit.SigningRequestProvenance.Process`` describing the process.
@@ -55,10 +61,14 @@ extension SigningRequestTracer {
         var pathBuffer = [UInt8](repeating: 0, count: Int(MAXPATHLEN))
         let pathLength = unsafe proc_pidpath(pid, &pathBuffer, UInt32(pathBuffer.count))
         let path = pathLength > 0 ? String(decoding: pathBuffer.prefix(while: { $0 != 0 }), as: UTF8.self) : ""
-        let started = unsafe pidAndNameInfo.kp_proc.p_starttime
-        let startTime = started.tv_sec > 0 ? UInt64(started.tv_sec) * 1_000_000 + UInt64(started.tv_usec) : nil
+        let startTime = unsafe startTime(of: pidAndNameInfo)
         let hash = codeHash(attributes: [kSecGuestAttributePid: pid])
         return .init(pid: pid, processName: procName, appName: appName(for: pid), iconURL: iconURL(for: pid), path: path, validSignature: hash != nil, parentPID: ppid, codeHash: hash, startTime: startTime)
+    }
+
+    private func startTime(of info: kinfo_proc) -> UInt64? {
+        let started = unsafe info.kp_proc.p_starttime
+        return started.tv_sec > 0 ? UInt64(started.tv_sec) * 1_000_000 + UInt64(started.tv_usec) : nil
     }
 
     private func codeHash(attributes: [CFString: Any]) -> Data? {

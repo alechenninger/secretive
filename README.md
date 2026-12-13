@@ -23,15 +23,17 @@ If your Mac has a Secure Enclave, it also has support for strong access controls
 
 ### Approving repeated requests
 
-Run your command. When a key needs authentication, Secretive opens the review window automatically. Check the key and signing details, adjust **Caller** and **Duration** if needed, then choose **Authenticate**. Complete the macOS prompt once. Matching requests, including ones already waiting, can then proceed without another prompt until the approval expires.
+Run your command. When a key needs authentication, Secretive opens the review window automatically. Check the key and destination or signing purpose. For repeated requests, adjust the process selectors and **Duration**, choose **Allow for 5 minutes** (or your chosen duration), then complete the macOS prompt. The timer starts when authentication succeeds.
 
 The initial selection is the current app instance for five minutes. Secretive remembers your last confirmed caller and duration separately for SSH and Git. It suggests them again only for the same key, verified executable chain and destination or signing namespace. A saved choice always requires fresh confirmation after the approval ends. **Allow Once** and **Allow Batch Once** leave these defaults unchanged.
 
-Each approval covers one key and the same chain of signed executables. Hover over **Verified chain** to inspect the executable paths.
+The tree starts with the app. Each indented program was started by the program above it. Open **Verification details** to inspect process IDs and paths. Every matching request must use the same key and the same signed programs in the same order.
 
-- **This app instance** is the default. It can include multiple terminal tabs in that running app.
-- Choose a specific process such as `bash` or `zsh` to limit approval to that shell session, or a running `git` process to restrict it to one operation. If a batch spans several shells, choosing one shell leaves the others pending.
-- **Verified chain across launches** includes matching pending requests and other instances of the calling app, even after it restarts. Every executable path and code signature must still match. The approval expires after the selected duration or when the Secretive agent quits.
+- **This instance** requires the same running process and selects its parents too. Choose it on a shell to limit the approval to that shell session.
+- **Any instance** allows new runs of that program and the programs below it. Choose it on the top row to include other app instances and relaunches during the approval.
+- For example, select **This instance** on Code Helper and **Any instance** on `bash` to allow new shells under that particular helper. When several requests are waiting, use **Show processes** to inspect a different request before choosing a scope.
+
+If the client disconnects during a timed review, the original request ends. You can dismiss the review or finish authenticating for future matches. A matching retry joins the same review. If a required process has exited, Secretive marks it unavailable and leaves the decision to change its scope to you. One-time approvals end when their clients disconnect.
 
 SSH logins must also match the username and verified server key, including aliases that share that key. Git signing covers the `git` namespace across repositories within the selected scope. SSH login and Git signing require separate approvals. If a request is ineligible for timed approval, the review window explains why and offers one-time approval.
 

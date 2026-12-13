@@ -13,19 +13,17 @@ struct PendingRequestsView: View {
     @Environment(\.settingsStore) private var settingsStore
 
     var body: some View {
-        let groups = authenticationHandler.reviewID == reviewID ? authenticationHandler.requestGroups : []
+        let reviews = authenticationHandler.reviewID == reviewID ? authenticationHandler.reviews : []
         ScrollView {
             VStack(spacing: 16) {
-                ForEach(groups, id: \.first?.id) { requests in
-                    if let first = requests.first {
-                        if first.id != groups.first?.first?.id {
-                            Divider()
-                        }
-                        RequestReview(
-                            first: first, requests: requests, handler: authenticationHandler,
-                            selection: authenticationHandler.suggestedApproval(for: first)
-                        )
+                ForEach(reviews) { review in
+                    if review.id != reviews.first?.id {
+                        Divider()
                     }
+                    RequestReview(
+                        review: review, handler: authenticationHandler,
+                        selection: authenticationHandler.suggestedApproval(for: review.reference)
+                    )
                 }
             }
             .padding(20)
@@ -90,29 +88,44 @@ private struct ReviewWindowFocus: NSViewRepresentable {
 }
 
 private struct RequestReview: View {
-    let first: SignatureRequest
-    let requests: [SignatureRequest]
+    let review: AuthenticationHandler.Review
     let handler: AuthenticationHandler
     @State var selection: ApprovalSelection?
 
     var body: some View {
+        let count = selection.map { handler.waitingCount(for: $0.scope) }
         VStack(alignment: .leading, spacing: 14) {
             header
             requestDetails
             Divider()
-            if let choice = Binding($selection) {
-                approvalControls(choice)
-            } else if let restriction = first.timedApprovalRestriction {
-                Label("Timed approval unavailable. \(restriction.explanation)", systemImage: "info.circle")
-                    .foregroundStyle(.secondary)
-            }
-            if requests.count > 1 {
+            if let choice = Binding($selection), let count {
+                // A disconnected client can no longer tell us when a pinned
+                // ancestor exits. Refresh its status while the review stays open.
+                TimelineView(.animation(minimumInterval: 2, paused: count > 0 || handler.isAuthenticating)) { _ in
+                    let unavailable = handler.unavailableInstance(in: choice.wrappedValue.scope)
+                    VStack(alignment: .leading, spacing: 14) {
+                        processTree(unavailable: unavailable)
+                        approvalControls(choice, count: count, unavailable: unavailable)
+                        individualRequests
+                        actions(matching: count, unavailable: unavailable != nil)
+                    }
+                }
+            } else {
+                processTree(unavailable: nil)
+                if let restriction = first.timedApprovalRestriction {
+                    Label("Timed approval unavailable. \(restriction.explanation)", systemImage: "info.circle")
+                        .foregroundStyle(.secondary)
+                }
                 individualRequests
+                actions(matching: requests.count, unavailable: false)
             }
-            actions
         }
         .disabled(handler.isAuthenticating)
     }
+
+    private var first: SignatureRequest { review.reference }
+    private var requests: [SignatureRequest] { review.waiting }
+    private var processes: [SigningRequestProvenance.Process] { first.provenance.chain.reversed() }
 
     private var header: some View {
         HStack(spacing: 12) {
@@ -125,7 +138,7 @@ private struct RequestReview: View {
             VStack(alignment: .leading, spacing: 3) {
                 title
                     .font(.title3.bold())
-                Text("\(first.provenance.origin.displayName) (PID \(String(first.provenance.origin.pid)))")
+                Text(first.provenance.origin.displayName)
                     .foregroundStyle(.secondary)
             }
             Spacer()
@@ -174,108 +187,159 @@ private struct RequestReview: View {
                     Text(signature.namespace).monospaced()
                 }
             }
-            GridRow {
-                Text(first.matchingScope == nil ? "Caller chain" : "Verified chain")
-                    .foregroundStyle(.secondary)
-                Text(first.provenance.chain.reversed().map(\.displayName).joined(separator: " → "))
-                    .help(first.provenance.chain.reversed().map(\.path).joined(separator: "\n"))
-            }
         }
         .fixedSize(horizontal: false, vertical: true)
     }
 
-    private func approvalControls(_ choice: Binding<ApprovalSelection>) -> some View {
-        let scope = choice.wrappedValue.scope
-        let count = handler.requestGroups.joined().count(where: scope.matches)
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 16) {
-                Picker("Caller", selection: choice.scope) {
-                    if count == 0 {
-                        Text("Caller disconnected").tag(scope).disabled(true)
+    private func processTree(unavailable: Int?) -> some View {
+        let chain = processes
+        let indent = min(16, 220 / CGFloat(max(1, chain.count - 1)))
+        return VStack(alignment: .leading, spacing: 6) {
+            ForEach(chain.indices, id: \.self) { row in
+                let process = chain[row]
+                let pinned = row < (selection?.scope.pinnedCount ?? 0)
+                HStack(spacing: 6) {
+                    if row > 0 {
+                        Image(systemName: "arrow.turn.down.right")
+                            .font(.caption)
+                            .foregroundStyle(.tertiary)
+                            .accessibilityHidden(true)
                     }
-                    ForEach(callerOptions, id: \.self) { option in
-                        Text(option.description).tag(option)
+                    Text(process.displayName)
+                        .fontWeight(pinned ? .medium : .regular)
+                    if pinned || chain.count(where: { $0.displayName == process.displayName }) > 1 {
+                        Text("PID \(String(process.pid))")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                    if row == unavailable {
+                        Text("Unavailable").foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    if selection != nil {
+                        instancePicker(row: row, process: process)
                     }
                 }
-                Picker("Duration", selection: choice.duration) {
-                    ForEach(ApprovalDuration.allCases, id: \.self) { duration in
-                        Text(duration.description).tag(duration)
-                    }
-                }
-                .fixedSize()
+                .padding(.leading, CGFloat(row) * indent)
+                .help(process.path)
             }
+            DisclosureGroup("Verification details") {
+                ForEach(chain.indices, id: \.self) { row in
+                    let process = chain[row]
+                    HStack(alignment: .firstTextBaseline) {
+                        Text("PID \(String(process.pid))")
+                        Text(process.path.isEmpty ? process.displayName : process.path)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .textSelection(.enabled)
+                }
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+        }
+    }
+
+    private func instancePicker(row: Int, process: SigningRequestProvenance.Process) -> some View {
+        let canPin = first.timedScope(pinning: row + 1) != nil
+        let pinned = Binding(
+            get: { row < (selection?.scope.pinnedCount ?? 0) },
+            set: { selection?.setPinned($0, at: row, for: first) }
+        )
+        return Picker("Instance of \(process.displayName), PID \(String(process.pid))", selection: pinned) {
+            Text("This instance").tag(true).disabled(!canPin)
+            Text("Any instance").tag(false)
+        }
+        .labelsHidden()
+        .fixedSize()
+        .disabled(!canPin)
+        .help(canPin
+            ? Text("This instance also selects its parents. Any instance also applies to the programs below it.")
+            : Text("Secretive couldn’t verify the start time of this process or a parent."))
+    }
+
+    private func approvalControls(_ choice: Binding<ApprovalSelection>, count: Int, unavailable: Int?) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Picker("Duration", selection: choice.duration) {
+                ForEach(ApprovalDuration.allCases, id: \.self) { duration in
+                    Text(duration.description).tag(duration)
+                }
+            }
+            .fixedSize()
             VStack(alignment: .leading, spacing: 4) {
-                switch scope.caller {
-                case .app:
-                    Text("Includes other tabs in this app instance with the same verified chain.")
-                case .process:
-                    Text("Only this process in the same running app and verified chain.")
-                case .verifiedChain:
-                    Label("Includes all current and future instances of \(scope.name) with the same verified chain.", systemImage: "exclamationmark.triangle")
+                if choice.wrappedValue.scope.pinnedCount == 0 {
+                    Text("Includes other instances of \(first.provenance.origin.displayName) and future launches. Each program must match.")
+                } else {
+                    Text("Each program must match. “This instance” also requires that process to stay running.")
                 }
                 if case .connection = first.target {
                     Text("Only this username and verified server key, including aliases.")
                 } else {
                     Text("Applies to commits and tags across repositories.")
                 }
-                if count > 1 {
-                    Text("This approves \(count) matching pending requests.").fontWeight(.medium)
-                }
             }
             .font(.callout)
             .foregroundStyle(.secondary)
             .fixedSize(horizontal: false, vertical: true)
-            if count == 0 {
-                Text("Select a connected caller to continue.")
-            } else {
-                TimelineView(.everyMinute) { context in
-                    let expiry = context.date.addingTimeInterval(Double(choice.wrappedValue.duration.rawValue))
-                    Label("Matching requests can sign without another prompt until about \(expiry.formatted(date: .omitted, time: .shortened)).", systemImage: "clock")
-                        .font(.callout)
+
+            Group {
+                if let unavailable {
+                    Label("Secretive can’t confirm \(processes[unavailable].displayName) is still running. Review its instance setting.", systemImage: "info.circle")
+                } else if count == 0 {
+                    Label("This request ended. You can still allow future matching requests.", systemImage: "info.circle")
+                } else if count > 1 {
+                    Label("This will approve \(count) waiting requests and future matches.", systemImage: "clock")
+                } else {
+                    Label("Matching requests won’t need another prompt during this time.", systemImage: "clock")
                 }
             }
+            .font(.callout)
+            .fixedSize(horizontal: false, vertical: true)
         }
     }
 
-    /// A group can span several shells. Offer each running process once so
-    /// a narrower selection leaves the other clients waiting for review.
-    private var callerOptions: [TimedApprovalScope] {
-        var seen = Set<TimedApprovalScope>()
-        return requests.flatMap(\.timedScopes).filter { seen.insert($0).inserted }
-    }
-
-    private var actions: some View {
+    private func actions(matching count: Int, unavailable: Bool) -> some View {
         HStack {
-            Button("Deny") { handler.denyRequests(requests) }
+            Button(requests.isEmpty ? "Dismiss" : "Deny") { handler.dismissReview(review) }
             Spacer()
             Button(requests.count > 1 ? "Allow Batch Once" : "Allow Once") {
                 Task { try? await handler.approveRequests(requests) }
             }
+            .disabled(requests.isEmpty || count == 0)
             if let selection {
-                let matching = requests.filter(selection.scope.matches)
-                Button("Authenticate") {
-                    Task {
-                        try? await handler.approveRequests(matching, duration: selection.duration, scope: selection.scope)
+                Button {
+                    Task { try? await handler.approveReview(review, selection: selection) }
+                } label: {
+                    if count == 0 {
+                        Text("Allow future requests for \(selection.duration.description)")
+                    } else {
+                        Text("Allow for \(selection.duration.description)")
                     }
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(matching.isEmpty)
+                .disabled(unavailable)
             }
         }
         .controlSize(.large)
     }
 
-    private var individualRequests: some View {
-        DisclosureGroup("Review \(requests.count) requests individually") {
-            ForEach(requests) { request in
-                HStack {
-                    Text(request.date, style: .time)
-                    Text("PID \(String(request.provenance.chain[0].pid))")
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Button("Deny") { handler.denyRequests([request]) }
-                    Button("Allow Once") {
-                        Task { try? await handler.approveRequests([request]) }
+    /// A group can span several shells. Choose which process tree to
+    /// edit without approving requests from the other shells.
+    @ViewBuilder private var individualRequests: some View {
+        if requests.count > 1 || (requests.count == 1 && requests.first?.id != first.id) {
+            DisclosureGroup("Review waiting requests individually") {
+                ForEach(requests) { request in
+                    HStack {
+                        Text(request.date, style: .time)
+                        Text("PID \(String(request.provenance.chain[0].pid))")
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        if selection != nil && request.id != first.id {
+                            Button("Show processes") { handler.showProcesses(for: request) }
+                        }
+                        Button("Deny") { handler.denyRequests([request]) }
+                        Button("Allow Once") {
+                            Task { try? await handler.approveRequests([request]) }
+                        }
                     }
                 }
             }

@@ -21,15 +21,21 @@ private struct TestSecret: Secret {
         target: SigningRequestTarget? = .signature(.init(namespace: "git", hashAlgorithm: "sha512", hash: Data())),
         mayReuse: Bool = true, supportsTimedApprovals: Bool = true,
         shellID: Int32? = nil, shellStart: UInt64? = 30, shellVerified: Bool = true,
+        helperID: Int32? = nil, helperStart: UInt64? = 40, signerStart: UInt64? = nil,
         appName: String? = "Visual Studio Code", appPath: String = "/Applications/Code", parentPID: Int32 = 1
     ) -> SignatureRequest {
         let signer = SigningRequestProvenance.Process(pid: 100, processName: "ssh-keygen", appName: nil, iconURL: nil,
-            path: "/usr/bin/ssh-keygen", validSignature: true, parentPID: shellID ?? appID, codeHash: signerHash)
+            path: "/usr/bin/ssh-keygen", validSignature: true, parentPID: shellID ?? helperID ?? appID,
+            codeHash: signerHash, startTime: signerStart)
         var provenance = SigningRequestProvenance(root: signer, peerCodeHash: peerHash)
         if let shellID {
             provenance.chain.append(.init(pid: shellID, processName: "bash", appName: nil, iconURL: nil,
-                path: "/opt/homebrew/bin/bash", validSignature: shellVerified, parentPID: appID,
+                path: "/opt/homebrew/bin/bash", validSignature: shellVerified, parentPID: helperID ?? appID,
                 codeHash: shellVerified ? Data([3]) : nil, startTime: shellStart))
+        }
+        if let helperID {
+            provenance.chain.append(.init(pid: helperID, processName: "Helper", appName: nil, iconURL: nil,
+                path: "/Applications/Helper", validSignature: true, parentPID: appID, codeHash: Data([4]), startTime: helperStart))
         }
         provenance.chain.append(.init(pid: appID, processName: "Code", appName: appName, iconURL: nil,
             path: appPath, validSignature: true, parentPID: parentPID, codeHash: appHash, startTime: appStart))
@@ -78,6 +84,8 @@ private struct TestSecret: Secret {
         try await waitForRequest(second, in: handler)
         try client.close()
         try await waitUntil { handler.requestGroups == [[second]] }
+        #expect(handler.reviews.first?.reference == first)
+        #expect(handler.reviews.first?.waiting == [second])
         await #expect(throws: CancellationError.self) {
             try await handler.approveRequests([first], duration: .threeHours)
         }
@@ -85,6 +93,200 @@ private struct TestSecret: Secret {
         try await handler.approveRequests([second], duration: .threeHours)
         #expect(try await live.value.valid(for: second))
         try await serving.value
+    }
+
+    @Test func disconnectKeepsTheReviewButReleasesTheClient() async throws {
+        let handler = AuthenticationHandler { _, _ in true }
+        handler.setPendingRequestHandler { _ in }
+        let first = request(target: login())
+        let waiting = enqueue(first, in: handler)
+        try await waitForRequest(first, in: handler)
+        let id = try #require(handler.reviewID)
+        waiting.cancel()
+        await #expect(throws: CancellationError.self) { try await waiting.value }
+        #expect(!handler.hasPendingRequests)
+        #expect(handler.reviewID == id)
+        let review = try #require(handler.reviews.first)
+        #expect(review.waiting.isEmpty)
+        await #expect(throws: CancellationError.self) { try await handler.approveRequests([first]) }
+        handler.dismissReview(review)
+        #expect(handler.reviewID == nil)
+        let choice = try #require(handler.suggestedApproval(for: first))
+        await #expect(throws: CancellationError.self) { try await handler.approveReview(review, selection: choice) }
+        #expect(handler.activeApprovals.isEmpty)
+    }
+
+    @Test func disconnectedReviewCanAuthorizeFutureMatchesWithoutSigningTheOldRequest() async throws {
+        var prompts = 0
+        let handler = AuthenticationHandler(processStartTime: { $0 == 10 ? 20 : nil }) { _, _ in
+            prompts += 1
+            return true
+        }
+        handler.setPendingRequestHandler { _ in }
+        let first = request(target: login(), shellID: 11)
+        let waiting = enqueue(first, in: handler)
+        try await waitForRequest(first, in: handler)
+        let choice = try #require(handler.suggestedApproval(for: first))
+        waiting.cancel()
+        await #expect(throws: CancellationError.self) { try await waiting.value }
+        let review = try #require(handler.reviews.first)
+        try await handler.approveReview(review, selection: choice)
+        let approval = try #require(handler.activeApprovals.first)
+        #expect(approval.signatureCount == 0)
+        #expect(handler.reviewID == nil)
+        #expect(handler.reviews.isEmpty)
+        let retry = request(target: login(), shellID: 12)
+        try #require(approval.scope.matches(retry))
+        let context = try await handler.authenticatedContext(for: retry)
+        #expect(context.id == approval.id)
+        #expect(!context.valid(for: request(target: login(user: "other"), shellID: 12)))
+        #expect(!context.valid(for: request(target: login(hostKey: Data([9])), shellID: 12)))
+        #expect(!context.valid(for: request(shellID: 12)))
+        #expect(!context.valid(for: request(appStart: 21, target: login(), shellID: 12)))
+        #expect(prompts == 1)
+        #expect(handler.recordSignature(using: context)?.count == 1)
+    }
+
+    @Test func exitWhileAuthenticatingKeepsTheSelectionUntilExplicitlyBroadened() async throws {
+        var finish: CheckedContinuation<Bool, Never>?
+        var shellStart: UInt64? = 30
+        var prompts = 0
+        let handler = AuthenticationHandler(processStartTime: { $0 == 10 ? 20 : shellStart }) { _, _ in
+            prompts += 1
+            if prompts == 1 { return await withCheckedContinuation { finish = $0 } }
+            return true
+        }
+        handler.setPendingRequestHandler { _ in }
+        let first = request(shellID: 11)
+        let waiting = enqueue(first, in: handler)
+        try await waitForRequest(first, in: handler)
+        waiting.cancel()
+        await #expect(throws: CancellationError.self) { try await waiting.value }
+        let review = try #require(handler.reviews.first)
+        var choice = try #require(handler.suggestedApproval(for: first))
+        choice.setPinned(true, at: 1, for: first)
+        let pinned = choice
+        let prompt = Task { try await handler.approveReview(review, selection: pinned) }
+        try await waitUntil { finish != nil }
+        shellStart = nil
+        finish?.resume(returning: true)
+        await #expect(throws: CancellationError.self) { try await prompt.value }
+        #expect(handler.activeApprovals.isEmpty)
+        #expect(handler.reviews.first?.id == review.id)
+        shellStart = 31
+        #expect(handler.unavailableInstance(in: choice.scope) == 1)
+        await #expect(throws: CancellationError.self) { try await handler.approveReview(review, selection: pinned) }
+        #expect(prompts == 1)
+        choice.setPinned(false, at: 1, for: first)
+        try await handler.approveReview(review, selection: choice)
+        #expect(handler.activeApprovals.first?.scope.pid == 10)
+        #expect(prompts == 2)
+    }
+
+    @Test func oneTimePromptEndsOnDisconnectAndCannotBecomeTimed() async throws {
+        var finish: CheckedContinuation<Bool, Never>?
+        var context: AuthenticationContext?
+        let handler = AuthenticationHandler { prompt, _ in
+            context = prompt
+            return await withCheckedContinuation { finish = $0 }
+        }
+        handler.setPendingRequestHandler { _ in }
+        let first = request()
+        let waiting = enqueue(first, in: handler)
+        try await waitForRequest(first, in: handler)
+        let prompt = Task { try await handler.approveRequests([first]) }
+        try await waitUntil { finish != nil }
+        waiting.cancel()
+        await #expect(throws: CancellationError.self) { try await waiting.value }
+        #expect(context?.valid(for: first) == false)
+        finish?.resume(returning: true)
+        await #expect(throws: CancellationError.self) { try await prompt.value }
+        #expect(handler.reviewID == nil)
+        #expect(handler.reviews.isEmpty)
+        #expect(handler.activeApprovals.isEmpty)
+    }
+
+    @Test func disconnectDuringTimedAuthenticationKeepsThePromptAndAcceptsARetry() async throws {
+        var finish: CheckedContinuation<Bool, Never>?
+        var context: AuthenticationContext?
+        var presentations = 0
+        let handler = AuthenticationHandler { prompt, _ in
+            context = prompt
+            return await withCheckedContinuation { finish = $0 }
+        }
+        handler.setPendingRequestHandler { _ in presentations += 1 }
+        let first = request(target: login(), shellID: 11)
+        let waiting = enqueue(first, in: handler)
+        try await waitForRequest(first, in: handler)
+        let review = try #require(handler.reviews.first)
+        let selection = try #require(handler.suggestedApproval(for: first))
+        let approval = Task { try await handler.approveReview(review, selection: selection) }
+        try await waitUntil { finish != nil }
+        waiting.cancel()
+        await #expect(throws: CancellationError.self) { try await waiting.value }
+        #expect(context?.valid(for: first) == true)
+        let retry = request(target: login(), shellID: 12)
+        let next = enqueue(retry, in: handler)
+        try await waitForRequest(retry, in: handler)
+        #expect(presentations == 1)
+        #expect(handler.reviews.count == 1)
+        #expect(handler.reviews.first?.reference == first)
+        #expect(handler.reviews.first?.waiting == [retry])
+        finish?.resume(returning: true)
+        defer { next.cancel() }
+        try await approval.value
+        #expect(handler.reviewID == nil)
+        try #require(!handler.hasPendingRequests)
+        #expect(try await next.value.id == handler.activeApprovals.first?.id)
+    }
+
+    @Test func choosingAnotherShellReplacesTheReferenceAndRejectsStaleSelections() async throws {
+        let handler = AuthenticationHandler { _, _ in true }
+        handler.setPendingRequestHandler { _ in }
+        let first = request(shellID: 11)
+        let second = request(shellID: 12)
+        let one = enqueue(first, in: handler)
+        try await waitForRequest(first, in: handler)
+        let stale = try #require(handler.reviews.first)
+        let two = enqueue(second, in: handler)
+        try await waitForRequest(second, in: handler)
+        handler.showProcesses(for: second)
+        let review = try #require(handler.reviews.first)
+        #expect(review.reference == second)
+        var choice = try #require(handler.suggestedApproval(for: second))
+        await #expect(throws: CancellationError.self) { try await handler.approveReview(stale, selection: choice) }
+        choice.setPinned(true, at: 1, for: second)
+        #expect(handler.waitingCount(for: choice.scope) == 1)
+        try await handler.approveReview(review, selection: choice)
+        #expect(try await two.value.valid(for: second))
+        #expect(handler.reviews.first?.waiting == [first])
+        #expect(handler.reviews.first?.reference == first)
+        handler.closeReview(try #require(handler.reviewID))
+        await #expect(throws: CancellationError.self) { try await one.value }
+    }
+
+    @Test func dismissingDisconnectedReviewDuringAuthenticationCannotGrantFutureAccess() async throws {
+        var finish: CheckedContinuation<Bool, Never>?
+        let handler = AuthenticationHandler(processStartTime: { _ in 20 }) { _, _ in
+            await withCheckedContinuation { finish = $0 }
+        }
+        handler.setPendingRequestHandler { _ in }
+        let first = request()
+        let waiting = enqueue(first, in: handler)
+        try await waitForRequest(first, in: handler)
+        let id = try #require(handler.reviewID)
+        waiting.cancel()
+        await #expect(throws: CancellationError.self) { try await waiting.value }
+        let review = try #require(handler.reviews.first)
+        let choice = try #require(handler.suggestedApproval(for: first))
+        let prompt = Task { try await handler.approveReview(review, selection: choice) }
+        try await waitUntil { finish != nil }
+        handler.closeReview(id)
+        finish?.resume(returning: true)
+        await #expect(throws: CancellationError.self) { try await prompt.value }
+        #expect(handler.reviewID == nil)
+        #expect(handler.reviews.isEmpty)
+        #expect(handler.activeApprovals.isEmpty)
     }
 
     @Test func allowOnceResolvesTheReviewedRequests() async throws {
@@ -245,6 +447,45 @@ private struct TestSecret: Secret {
         #expect(request(supportsTimedApprovals: false).timedApprovalRestriction == .unsupportedStore)
         #expect(request(supportsTimedApprovals: false).timedScopes.isEmpty)
         #expect(request(shellID: 11, shellStart: nil).timedScopes.compactMap(\.pid) == [10])
+    }
+
+    @Test func treeSelectorsCascadeInBothDirectionsAndPreserveTheChosenDepth() throws {
+        let first = request(shellID: 11, helperID: 20, signerStart: 50)
+        var defaults = ApprovalDefaults()
+        var choice = try #require(defaults.selection(for: first))
+        #expect(choice.scope.pinnedCount == 1)
+        choice.setPinned(true, at: 3, for: first)
+        #expect(choice.scope.pinnedCount == 4)
+        #expect(!choice.scope.matches(request(shellID: 11, helperID: 20, signerStart: 51)))
+        choice.setPinned(false, at: 2, for: first)
+        #expect(choice.scope.pinnedCount == 2)
+        #expect(choice.scope.pid == 20)
+        #expect(choice.scope.matches(request(shellID: 12, helperID: 20, signerStart: 51)))
+        #expect(!choice.scope.matches(request(shellID: 12, helperID: 20, helperStart: 41)))
+        #expect(!choice.scope.matches(request(appStart: 21, shellID: 12, helperID: 20)))
+        #expect(!choice.scope.matches(request(shellID: 12, shellVerified: false, helperID: 20)))
+        defaults.remember(scope: choice.scope, duration: .oneHour, for: first)
+        let fresh = request(appID: 21, shellID: 22, helperID: 23)
+        let restored = try #require(defaults.selection(for: fresh))
+        #expect(restored.scope.pinnedCount == 2)
+        #expect(restored.scope.pid == 23)
+        #expect(restored.duration == .oneHour)
+        choice.setPinned(false, at: 0, for: first)
+        #expect(choice.scope.pinnedCount == 0)
+        #expect(choice.scope.matches(fresh))
+        #expect(!choice.scope.matches(request(shellID: 12)))
+        choice.setPinned(true, at: 1, for: first)
+        #expect(choice.scope.pinnedCount == 2)
+    }
+
+    @Test func pinningRequiresEveryAncestorIncludingIntermediateHelpers() throws {
+        let first = request(shellID: 11, helperID: 20)
+        let shell = try #require(first.timedScopes.first { $0.pid == 11 })
+        #expect(!shell.matches(request(shellID: 11, helperID: 21)))
+        #expect(!shell.matches(request(shellID: 11, helperID: 20, helperStart: 41)))
+        #expect(!shell.matches(request(shellID: 11, helperID: 20, helperStart: nil)))
+        let incomplete = request(shellID: 11, helperID: 20, helperStart: nil)
+        #expect(incomplete.timedScopes.compactMap(\.pid) == [10])
     }
 
     @Test func narrowedApprovalPinsShellAndPreservesOtherChecks() async throws {

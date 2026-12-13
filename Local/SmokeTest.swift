@@ -115,8 +115,8 @@ enum SmokeTest {
         }
     }
 
-    /// Exercise the real review view behind another window, then deny the
-    /// disposable request without attempting user authentication.
+    /// Exercise the real review view behind another window, then disconnect
+    /// the disposable client without attempting user authentication.
     @MainActor private static func verifyReviewWindow(
         store: SecureEnclaveSecretKit.SecureEnclave.Store, settings: SettingsStore, certificates: CertificateStore
     ) {
@@ -155,16 +155,23 @@ enum SmokeTest {
             review.contentViewController = content
             print("Single Git review fits in", size)
         }
-        Task {
+        let client = Task {
             _ = await agent.handle(request: request, provenance: origin, hosts: nil)
-            guard review.isKeyWindow, review.defaultButtonCell == nil else { exit(1) }
-            print("Verified automatic review, initial scope, focus and no default approval button")
+        }
+        Task {
+            await client.value
+            guard review.isKeyWindow, review.defaultButtonCell == nil,
+                  let id = handler.reviewID, let remaining = handler.reviews.first,
+                  remaining.waiting.isEmpty, !handler.hasPendingRequests else { exit(1) }
+            handler.closeReview(id)
+            guard handler.reviewID == nil, handler.activeApprovals.isEmpty else { exit(1) }
+            print("Verified automatic review, initial scope, focus, no default approval button and review after disconnect")
             exit(0)
         }
         _ = NotificationCenter.default.addObserver(forName: NSWindow.didBecomeKeyNotification, object: review, queue: .main) { _ in
             MainActor.assumeIsolated {
-                guard let id = handler.reviewID, app.isActive, review.isVisible else { return }
-                handler.closeReview(id)
+                guard handler.reviewID != nil, app.isActive, review.isVisible else { return }
+                client.cancel()
             }
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 5) {

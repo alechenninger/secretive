@@ -85,6 +85,14 @@ public final class AuthenticationContext: AuthenticationContextProtocol {
 
 @Observable @MainActor public final class AuthenticationHandler {
 
+    /// The request whose tree is being edited can outlive its socket. Only
+    /// requests still in the waiting list can ever receive a signature.
+    public struct Review: Identifiable, Sendable {
+        public let reference: SignatureRequest
+        public let waiting: [SignatureRequest]
+        public var id: UUID { reference.id }
+    }
+
     public struct ActiveApproval: Identifiable, Sendable {
         public var id: UUID { context.id }
         public let request: SignatureRequest
@@ -104,15 +112,22 @@ public final class AuthenticationContext: AuthenticationContextProtocol {
     private enum ReviewGroup: Hashable {
         case matching(MatchingApprovalScope)
         case individual(UUID)
+
+        init(_ request: SignatureRequest) {
+            self = request.matchingScope.map(Self.matching) ?? .individual(request.id)
+        }
     }
 
     private var pending: [UUID: PendingRequest] = [:]
+    private var reviewSources: [ReviewGroup: SignatureRequest] = [:]
     private var approvals: [UUID: ActiveApproval] = [:]
     private var currentAuthentication: AuthenticationContext?
+    private var authenticatingTimedApproval = false
     private var presentPendingAuth: ((UUID) -> Void)?
     private let settingsStore: SettingsStore?
     private var defaults: ApprovalDefaults
     private let reviewThreshold: () -> Int?
+    private let processStartTime: (Int32) -> UInt64?
     private let evaluate: (AuthenticationContext, Bool) async throws -> Bool
     private let logger = Logger(subsystem: "com.maxgoedjen.secretive.secretagent", category: "AuthenticationHandler")
 
@@ -130,11 +145,13 @@ public final class AuthenticationContext: AuthenticationContextProtocol {
     init(
         settingsStore: SettingsStore? = nil,
         reviewThreshold: @escaping () -> Int? = { 1 },
+        processStartTime: @escaping (Int32) -> UInt64? = SigningRequestTracer().startTime(for:),
         evaluate: @escaping (AuthenticationContext, Bool) async throws -> Bool
     ) {
         self.settingsStore = settingsStore
         self.defaults = settingsStore?[ApprovalDefaultsKey.self] ?? .init()
         self.reviewThreshold = reviewThreshold
+        self.processStartTime = processStartTime
         self.evaluate = evaluate
     }
 
@@ -149,9 +166,14 @@ public final class AuthenticationContext: AuthenticationContextProtocol {
     }
 
     public var requestGroups: [[SignatureRequest]] {
-        Dictionary(grouping: pending.values.map(\.request).sorted()) { request in
-            request.matchingScope.map(ReviewGroup.matching) ?? .individual(request.id)
-        }.values.sorted { $0[0] < $1[0] }
+        waitingByGroup.values.sorted { $0[0] < $1[0] }
+    }
+
+    public var reviews: [Review] {
+        let waiting = waitingByGroup
+        return reviewSources.map { group, reference in
+            Review(reference: reference, waiting: waiting[group] ?? [])
+        }.sorted { $0.reference < $1.reference }
     }
 
     public var activeApprovals: [ActiveApproval] {
@@ -160,6 +182,24 @@ public final class AuthenticationContext: AuthenticationContextProtocol {
 
     public func suggestedApproval(for request: SignatureRequest) -> ApprovalSelection? {
         defaults.selection(for: request)
+    }
+
+    public func waitingCount(for scope: TimedApprovalScope) -> Int {
+        pending.values.count { scope.matches($0.request) }
+    }
+
+    /// A live match has already verified the pinned instances. When only
+    /// the review remains, check for exit or PID reuse before granting it.
+    public func unavailableInstance(in scope: TimedApprovalScope) -> Int? {
+        guard !pending.values.contains(where: { scope.matches($0.request) }) else { return nil }
+        return scope.pinned.firstIndex { processStartTime($0.pid) != $0.startTime }
+    }
+
+    /// A batch can contain different shells. Only an explicit selection
+    /// should replace the tree the user is editing.
+    public func showProcesses(for request: SignatureRequest) {
+        guard reviewID != nil, !isAuthenticating, pending[request.id]?.request == request else { return }
+        reviewSources[ReviewGroup(request)] = request
     }
 
     func authenticatedContext(for request: SignatureRequest) async throws -> AuthenticationContext {
@@ -176,23 +216,39 @@ public final class AuthenticationContext: AuthenticationContextProtocol {
                 advance()
             }
         } onCancel: {
-            Task { @MainActor in self.denyRequests([request]) }
+            Task { @MainActor in self.disconnected(request) }
         }
+    }
+
+    private func disconnected(_ request: SignatureRequest) {
+        guard pending[request.id] != nil else { return }
+        let oneTime = !authenticatingTimedApproval && currentAuthentication?.valid(for: request) == true
+        guard reviewID != nil, request.matchingScope?.supportsTimedApprovals == true, !oneTime else {
+            denyRequests([request])
+            return
+        }
+        // Drop the continuation immediately. Keep the verified review and
+        // any timed authentication in progress, even as clients retry.
+        pending.removeValue(forKey: request.id)?.response.resume(throwing: CancellationError())
     }
 
     /// Only one system prompt runs at a time. Switching to review keeps its request queued.
     private func advance() {
-        guard !pending.isEmpty else {
+        guard !pending.isEmpty || !reviewSources.isEmpty else {
             reviewID = nil
             return
         }
-        guard reviewID == nil else { return }
+        if reviewID != nil {
+            addReviews()
+            return
+        }
         let reachedThreshold = reviewThreshold().map { pending.count >= $0 } ?? false
         if let presentPendingAuth, reviewNextRequest || reachedThreshold {
             reviewNextRequest = false
             let id = UUID()
             reviewID = id
             currentAuthentication?.invalidate()
+            addReviews()
             presentPendingAuth(id)
             return
         }
@@ -215,39 +271,65 @@ public final class AuthenticationContext: AuthenticationContextProtocol {
         }
     }
 
+    private var waitingByGroup: [ReviewGroup: [SignatureRequest]] {
+        Dictionary(grouping: pending.values.map(\.request).sorted(), by: ReviewGroup.init)
+    }
+
+    private func addReviews() {
+        for (group, requests) in waitingByGroup where reviewSources[group] == nil {
+            reviewSources[group] = requests.first
+        }
+    }
+
+    /// Only a currently displayed, verified review can start a future-only grant.
+    public func approveReview(_ review: Review, selection: ApprovalSelection) async throws {
+        let first = review.reference
+        guard reviewSources[ReviewGroup(first)] == first, selection.scope.matches(first) else {
+            throw CancellationError()
+        }
+        let others = review.waiting.filter { $0.id != first.id && selection.scope.matches($0) }
+        try await authenticate([first] + others, selection: selection)
+    }
+
     public func approveRequests(
         _ requests: [SignatureRequest], duration: ApprovalDuration? = nil, scope selection: TimedApprovalScope? = nil
     ) async throws {
-        guard let reviewID, currentAuthentication == nil, let first = requests.first,
+        guard let first = requests.first,
               requests.allSatisfy({ pending[$0.id]?.request == $0 }) else { throw CancellationError() }
-        let scope: TimedApprovalScope?
-        if duration != nil {
+        if let duration {
             guard let chosen = selection ?? first.timedScopes.first,
                   requests.allSatisfy(chosen.matches) else { throw CancellationError() }
-            scope = chosen
+            try await authenticate(requests, selection: .init(scope: chosen, duration: duration))
         } else {
             guard selection == nil else { throw CancellationError() }
             if requests.count > 1 {
                 guard let matching = first.matchingScope, requests.allSatisfy(matching.matches) else { throw CancellationError() }
             }
-            scope = nil
+            try await authenticate(requests, selection: nil)
         }
+    }
 
+    private func authenticate(_ requests: [SignatureRequest], selection: ApprovalSelection?) async throws {
+        guard let reviewID, currentAuthentication == nil, let first = requests.first else { throw CancellationError() }
         let reason: String?
-        if let duration, let scope {
-            reason = String(localized: "Allow matching requests from \(scope.description) to use “\(first.secret.name)” for \(duration.description)")
+        if let selection {
+            guard unavailableInstance(in: selection.scope) == nil else { throw CancellationError() }
+            reason = String(localized: "Allow matching requests from \(selection.scope.description) to use “\(first.secret.name)” for \(selection.duration.description)")
         } else {
             reason = nil
         }
         let context = AuthenticationContext(secret: first.secret, requests: requests, reason: reason)
         currentAuthentication = context
+        authenticatingTimedApproval = selection != nil
         defer {
             currentAuthentication = nil
+            authenticatingTimedApproval = false
             advance()
         }
         do {
             guard try await evaluate(context, first.secret.authenticationRequirement == .biometryCurrent),
-                  self.reviewID == reviewID, requests.contains(where: { pending[$0.id] != nil }) else {
+                  self.reviewID == reviewID, context.valid(for: first),
+                  selection != nil || requests.contains(where: { pending[$0.id] != nil }) else {
                 throw CancellationError()
             }
         } catch {
@@ -255,7 +337,15 @@ public final class AuthenticationContext: AuthenticationContextProtocol {
             throw error
         }
 
-        if let duration, let scope {
+        if let selection {
+            let scope = selection.scope
+            let duration = selection.duration
+            // The pinned shell may have exited during the password prompt.
+            // Leave the choice in place so only the user can broaden it.
+            guard unavailableInstance(in: scope) == nil else {
+                context.invalidate()
+                throw CancellationError()
+            }
             var updated = defaults
             updated.remember(scope: scope, duration: duration, for: first)
             if updated != defaults {
@@ -272,17 +362,27 @@ public final class AuthenticationContext: AuthenticationContextProtocol {
                 guard (try? await Task.sleep(until: deadline, clock: .continuous)) != nil else { return }
                 self?.endApproval(id)
             }
+            reviewSources = reviewSources.filter { !scope.matches($0.value) }
             resolve(pending.values.map(\.request).filter(reusable.valid), with: reusable)
         } else {
             resolve(requests, with: context)
         }
     }
 
+    public func dismissReview(_ review: Review) {
+        let group = ReviewGroup(review.reference)
+        guard !isAuthenticating, reviewSources[group] == review.reference else { return }
+        reviewSources[group] = nil
+        denyRequests(review.waiting)
+    }
+
     public func denyRequests(_ requests: [SignatureRequest]) {
         for request in requests {
             pending.removeValue(forKey: request.id)?.response.resume(throwing: CancellationError())
         }
-        if let currentAuthentication, !pending.values.contains(where: { currentAuthentication.valid(for: $0.request) }) {
+        finishReviews(for: requests)
+        if let currentAuthentication, requests.contains(where: currentAuthentication.valid),
+           !pending.values.contains(where: { currentAuthentication.valid(for: $0.request) }) {
             currentAuthentication.invalidate()
         }
         advance()
@@ -290,6 +390,8 @@ public final class AuthenticationContext: AuthenticationContextProtocol {
 
     public func closeReview(_ id: UUID) {
         guard reviewID == id else { return }
+        currentAuthentication?.invalidate()
+        reviewSources.removeAll()
         denyRequests(pending.values.map(\.request))
     }
 
@@ -311,6 +413,17 @@ public final class AuthenticationContext: AuthenticationContextProtocol {
     private func resolve(_ requests: [SignatureRequest], with context: AuthenticationContext) {
         for request in requests {
             pending.removeValue(forKey: request.id)?.response.resume(returning: context)
+        }
+        finishReviews(for: requests)
+    }
+
+    private func finishReviews(for requests: [SignatureRequest]) {
+        let remaining = Set(pending.values.map { ReviewGroup($0.request) })
+        for request in requests {
+            let group = ReviewGroup(request)
+            if reviewSources[group]?.id == request.id || !remaining.contains(group) {
+                reviewSources[group] = nil
+            }
         }
     }
 }
