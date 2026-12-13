@@ -15,7 +15,7 @@ import SecretAgentKit
 enum SmokeTest {
     private enum ReviewScenario: String {
         case disconnect = "check-review"
-        case switchApp = "check-switch"
+        case focus = "check-focus"
         case prompt = "check-prompt"
     }
 
@@ -192,8 +192,8 @@ enum SmokeTest {
         if collection == "archive" { UserDefaults.standard.removeObject(forKey: "LocalKeychainArchiveCreated") }
     }
 
-    /// Exercise the real review view behind another window, including when
-    /// the client disconnects or another process takes keyboard focus.
+    /// Run the production presenter with another app receiving keyboard input.
+    /// Use AppKit events to distinguish visible, focused, and closed windows.
     @MainActor private static func verifyReviewWindow(
         store: SecureEnclaveSecretKit.SecureEnclave.Store, settings: SettingsStore, certificates: CertificateStore,
         scenario: ReviewScenario
@@ -202,7 +202,7 @@ enum SmokeTest {
             print("A foreground app is required to test focus restoration")
             exit(1)
         }
-        let focus = ReviewFocus()
+        let review = ReviewWindow()
         let app = NSApplication.shared
         let handler = AuthenticationHandler(settingsStore: settings)
         let stores = SecretStoreList()
@@ -217,84 +217,96 @@ enum SmokeTest {
         let origin = SigningRequestProvenance(root: .init(pid: getpid(), processName: "SmokeTest",
             appName: "SmokeTest", iconURL: nil, path: CommandLine.arguments[0], verification: .success(hash),
             parentPID: nil, startTime: 1), peerVerification: .success(hash))
-        let other = NSWindow(contentRect: .init(x: 100, y: 100, width: 200, height: 100),
-                             styleMask: [.titled], backing: .buffered, defer: false)
-        let review = NSWindow(contentRect: .init(x: 100, y: 100, width: 620, height: 460),
-                              styleMask: [.titled], backing: .buffered, defer: false)
-        handler.setPendingRequestHandler { id in
-            guard let first = handler.requestGroups.first?.first,
-                  let suggestion = handler.suggestedApproval(for: first),
-                  suggestion.scope.pid == getpid(), suggestion.duration == .fiveMinutes else { exit(1) }
-            focus.begin(id)
-            other.makeKeyAndOrderFront(nil)
-            review.orderBack(nil)
-            let content = NSHostingController(rootView: PendingRequestsView(authenticationHandler: handler, reviewID: id, focus: focus))
-            let available = review.contentLayoutRect.size
-            let size = content.sizeThatFits(in: available)
-            guard size.height > 0, size.height < available.height else {
-                print("Expected the window to shrink to a single Git review", size)
+        let center = NotificationCenter.default
+        let workspace = NSWorkspace.shared.notificationCenter
+        let launched = center.notifications(named: NSApplication.didFinishLaunchingNotification, object: app)
+        review.observe(handler)
+        let visible = center.notifications(named: NSWindow.didChangeOcclusionStateNotification)
+        let client = Task {
+            // Exercise an already running agent. AppKit can otherwise treat
+            // the review as the application's initial launch window.
+            for await _ in launched { break }
+            guard !app.isActive, previous.isActive else {
+                print("Test app launched in the foreground before the request")
                 exit(1)
             }
-            review.setContentSize(size)
-            review.contentViewController = content
-            print("Single Git review fits in", size)
-        }
-        let ready = NotificationCenter.default.notifications(named: NSWindow.didBecomeKeyNotification, object: review)
-        let client = Task {
+            _ = workspace.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { note in
+                if note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication == .current {
+                    print("Secretive unexpectedly became the frontmost app")
+                    exit(1)
+                }
+            }
             _ = await agent.handle(request: request, provenance: origin, hosts: nil)
         }
         Task {
-            for await _ in ready where review.isKeyWindow && app.isActive { break }
-            guard let id = handler.reviewID, let first = handler.reviews.first?.reference,
-                  focus.window === review, review.defaultButtonCell == nil, review.isVisible else {
-                print("Review did not start with the expected window and controls", scenario, focus.window === review)
+            for await _ in visible where review.panel?.occlusionState.contains(.visible) == true { break }
+            guard let panel = review.panel, panel.isVisible, panel.level == .floating,
+                  !panel.isKeyWindow, !app.isActive, previous.isActive else {
+                print("Automatic review should be visible without interrupting typing", scenario)
                 exit(1)
             }
-            let restored = NSWorkspace.shared.notificationCenter.notifications(named: NSWorkspace.didActivateApplicationNotification)
+            let size = panel.contentLayoutRect.size
+            guard size.height > 0, size.height < 460, panel.defaultButtonCell == nil,
+                  let first = handler.requestGroups.first?.first,
+                  let suggestion = handler.suggestedApproval(for: first),
+                  suggestion.scope.pid == getpid(), suggestion.duration == .fiveMinutes else {
+                print("Unexpected review size, controls or approval scope", size)
+                exit(1)
+            }
+            print("Verified floating Git review, initial scope and uninterrupted focus", size)
+            // Add an ordinary management window after the test app has
+            // launched. It must stay behind the user's app during approval.
+            let management = NSWindow(contentRect: .init(x: 100, y: 100, width: 200, height: 100),
+                                      styleMask: [.titled], backing: .buffered, defer: false)
+            _ = center.addObserver(forName: NSWindow.didBecomeKeyNotification, object: management, queue: .main) { _ in
+                print("Secretive's management window took keyboard focus")
+                exit(1)
+            }
+            management.orderBack(nil)
+            let closed = center.notifications(named: NSWindow.willCloseNotification, object: panel)
+            let activations = workspace.notifications(named: NSWorkspace.didActivateApplicationNotification)
             switch scenario {
-            case .prompt:
-                let resigned = NotificationCenter.default.notifications(named: NSApplication.didResignActiveNotification)
-                Task { try? await handler.approveRequests([first]) }
-                for await _ in resigned { break }
-                guard handler.isAuthenticating, !app.isActive else { exit(1) }
-                print("Authentication panel took focus from the review")
-            case .switchApp:
-                // Switch apps while the request is still open. The coordinator
-                // must relinquish the review before we dismiss its window.
-                app.yieldActivation(to: previous)
-                previous.activate(options: [])
-                for await event in restored {
-                    if event.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication == previous { break }
-                }
-                guard focus.window == nil, handler.reviewID == id else {
-                    print("Unexpected focus after switch", focus.window === review, handler.reviewID == id,
-                          previous.activationPolicy.rawValue)
-                    exit(1)
-                }
-                handler.closeReview(id)
-                await client.value
-                print("Verified switching apps cancels focus restoration")
-                exit(0)
             case .disconnect:
                 client.cancel()
                 await client.value
                 guard let remaining = handler.reviews.first, remaining.waiting.isEmpty,
-                      !handler.hasPendingRequests else { exit(1) }
+                      !handler.hasPendingRequests, panel.isVisible, !panel.isKeyWindow else { exit(1) }
+                handler.dismissReview(remaining)
+            case .focus:
+                // The menu command explicitly opts in to keyboard navigation.
+                let focused = center.notifications(named: NSWindow.didBecomeKeyNotification, object: panel)
+                review.focus()
+                for await _ in focused { break }
+                guard panel.isKeyWindow, NSWorkspace.shared.frontmostApplication == previous else {
+                    print("Explicit focus should target only the panel", panel.isKeyWindow, previous.isActive)
+                    exit(1)
+                }
+                panel.performClose(nil)
+            case .prompt:
+                let resigned = center.notifications(named: NSWindow.didResignKeyNotification, object: panel)
+                review.focus()
+                Task { try? await handler.approveRequests([first]) }
+                for await _ in resigned { break }
+                guard handler.isAuthenticating else { exit(1) }
+                print("Authentication panel took focus from the review")
+                panel.close()
+                for await event in activations {
+                    if event.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication == previous { break }
+                }
             }
-            handler.closeReview(id)
+            for await _ in closed { break }
             await client.value
-            guard handler.reviewID == nil, handler.activeApprovals.isEmpty else { exit(1) }
-            for await event in restored {
-                if event.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication == previous { break }
+            guard handler.reviewID == nil, handler.activeApprovals.isEmpty,
+                  review.panel == nil, !management.isKeyWindow, NSWorkspace.shared.frontmostApplication == previous else {
+                print("Original app should have focus after dismissal", scenario, previous.isActive)
+                exit(1)
             }
-            print("Verified focus returned to the previously active app")
-            print(scenario == .prompt ? "Verified focus after the native prompt" :
-                "Verified automatic review, initial scope, focus, no default approval button and review after disconnect")
+            print("Verified review closed without activating Secretive", scenario)
             exit(0)
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 5) {
-            print("Review focus or restoration failed", scenario, app.isActive, review.isVisible,
-                  review.isKeyWindow, handler.hasPendingRequests)
+            print("Review test timed out", scenario, app.isActive, review.panel?.isVisible == true,
+                  review.panel?.isKeyWindow == true, handler.hasPendingRequests)
             exit(1)
         }
         app.run()

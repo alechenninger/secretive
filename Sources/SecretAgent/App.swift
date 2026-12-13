@@ -41,18 +41,17 @@ struct SecretAgent: AgentLifecycle {
     #endif
     private let notifier = Notifier()
     private let authenticationHandler = AuthenticationHandler(settingsStore: EnvironmentValues._settingsStore)
-    @State private var reviewFocus = ReviewFocus()
+    private let reviewWindow = ReviewWindow()
     private let publicKeyFileStoreController = PublicKeyFileStoreController(publicKeysURL: URL.publicKeyDirectory, certificatesURL: URL.certificatesDirectory)
 
-    @Environment(\.openWindow) var openWindow
     @Environment(\.settingsStore) private var settingsStore
 
     private static let logger = Logger(subsystem: "com.maxgoedjen.secretive.secretagent", category: "App")
     @SceneBuilder var body: some Scene {
         MenuBarExtra {
-            if let id = authenticationHandler.reviewID {
+            if authenticationHandler.reviewID != nil {
                 Button("Show Pending Requests…") {
-                    openWindow(value: PendingRequestsViewIdentifier(id: id))
+                    reviewWindow.focus()
                 }
             } else if settingsStore.reviewBeforeAuthentication {
                 if authenticationHandler.activeApprovals.isEmpty {
@@ -85,10 +84,7 @@ struct SecretAgent: AgentLifecycle {
             Image(systemName: authenticationHandler.activeApprovals.isEmpty ? "lock" : "lock.open")
                 .accessibilityLabel("Secretive approvals")
                 .task {
-                    authenticationHandler.setPendingRequestHandler { id in
-                        reviewFocus.begin(id)
-                        openWindow(value: PendingRequestsViewIdentifier(id: id))
-                    }
+                    reviewWindow.observe(authenticationHandler)
                     let socketController = SocketController(path: URL.socketPath)
                     #if SECRETIVE_LOCAL
                     EnvironmentValues._agentLaunchController.check()
@@ -139,15 +135,6 @@ struct SecretAgent: AgentLifecycle {
                     #endif
                 }
         }
-        WindowGroup(for: PendingRequestsViewIdentifier.self) { identifier in
-            if let review = identifier.wrappedValue {
-                PendingRequestsView(authenticationHandler: authenticationHandler, reviewID: review.id, focus: reviewFocus)
-            }
-        }
-        .windowStyle(.hiddenTitleBar)
-        .defaultSize(width: 660, height: 360)
-        .windowResizability(.contentSize)
-        .restorationBehavior(.disabled)
     }
 
     static func serve(_ agent: Agent, on socketController: SocketController) async {
@@ -172,10 +159,6 @@ struct SecretAgent: AgentLifecycle {
             }
         }
     }
-}
-
-struct PendingRequestsViewIdentifier: Codable, Hashable {
-    let id: UUID
 }
 
 #if !SECRETIVE_LOCAL

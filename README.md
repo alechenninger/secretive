@@ -25,7 +25,7 @@ If your Mac has a Secure Enclave, it also has support for strong access controls
 
 Run your command. When a key needs authentication, Secretive opens the review window automatically. Check the key and destination or signing purpose. For repeated requests, adjust the process selectors and **Duration**, choose **Allow for 5 minutes** (or your chosen duration), then complete the macOS prompt. The timer starts when authentication succeeds.
 
-When the review and macOS authentication prompt close, Secretive returns focus to the app you were using before the review appeared. If you switch apps during the review or while the prompt closes, Secretive leaves your choice alone.
+The review appears above your work while your keystrokes stay in the app you’re using. Click the review when you’re ready, or choose **Show Pending Requests…** from the menu bar lock to give the panel keyboard focus. The macOS authentication prompt takes focus after you choose an approval. Closing the review leaves Secretive’s main window in the background.
 
 The initial selection is the current app instance for five minutes. Secretive remembers your last confirmed caller and duration separately for SSH and Git. It suggests them again only for the same key, verified executable chain and destination or signing namespace. A saved choice always requires fresh confirmation after the approval ends. **Allow Once** and **Allow Batch Once** leave these defaults unchanged.
 

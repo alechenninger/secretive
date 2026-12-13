@@ -14,9 +14,9 @@ open "$HOME/Applications/Secretive Local.app"
 
 The test builds a separate sandboxed app with disposable Keychain records. It checks the install location from inside the sandbox, migrates old records, compares them byte for byte and checks deletion. It also tests P-384 signing after relaunch, refusal of silent signing on a user-presence key, settings, certificates, the XPC parser, and OpenSSH signing in the Git namespace. It verifies an SSH client and a signed shell outside the sandbox and checks that the review uses the shell’s full executable name.
 
-The test briefly opens a review window, checks that it fits a single request and receives keyboard focus, then checks that the review stays open when the test client disconnects. It dismisses the review without asking for a fingerprint and checks that focus returns to the previous app.
+The test opens a review above another app, checks that it fits a single request without taking keyboard focus, then checks that the review stays open when the test client disconnects. It dismisses the review without asking for a fingerprint and checks that the original app stays active.
 
-- `Local/build.sh --test-focus` also checks a deliberate app switch and the handoff from the native authentication panel. Run it with another app such as Terminal in front. The test cancels the prompt as soon as macOS takes focus. No password or fingerprint is needed.
+- `Local/build.sh --test-focus` also checks explicit keyboard focus from **Show Pending Requests…** and the native authentication prompt. Run it with another app such as Terminal in front. The test cancels the prompt as soon as macOS takes focus and checks that the original app regains focus while the management window stays in the background. No password or fingerprint is needed.
 - `Local/build.sh --test-locked` skips the window checks and tests the user-presence restriction directly on a disposable P-384 token because the production store needs an unlocked Mac to create a protected key.
 - Run `Local/build.sh` without arguments to build without installing.
 

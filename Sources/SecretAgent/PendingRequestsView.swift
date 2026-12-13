@@ -1,17 +1,68 @@
 import ApplicationServices
-import Combine
 import SecretAgentKit
 import SecretKit
 import SettingsKit
 import SSHProtocolKit
 import SwiftUI
 
-struct PendingRequestsView: View {
+/// Present automatic reviews above ordinary windows without taking keyboard
+/// input. AppKit handles focus when the user interacts with the panel.
+@MainActor final class ReviewWindow: NSObject, NSWindowDelegate {
+    private(set) var panel: NSPanel?
+    private var onClose: (() -> Void)?
+
+    func observe(_ handler: AuthenticationHandler) {
+        handler.setPendingRequestHandler { [weak self, weak handler] id in
+            guard let handler else { return }
+            self?.present(id, using: handler)
+        }
+    }
+
+    /// Only the explicit menu command should request keyboard focus.
+    func focus() {
+        panel?.makeKeyAndOrderFront(nil)
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        guard let closing = notification.object as? NSPanel, closing === panel else { return }
+        let action = onClose
+        onClose = nil
+        panel = nil
+        action?()
+    }
+
+    private func present(_ id: UUID, using handler: AuthenticationHandler) {
+        panel?.close()
+        let panel = NSPanel(contentRect: .zero,
+                            styleMask: [.titled, .closable, .resizable, .nonactivatingPanel],
+                            backing: .buffered, defer: false)
+        self.panel = panel
+        onClose = { [weak handler] in handler?.closeReview(id) }
+        panel.delegate = self
+        panel.isReleasedWhenClosed = false
+        panel.isRestorable = false
+        panel.title = String(localized: "Secretive approvals")
+        panel.titleVisibility = .hidden
+        panel.titlebarAppearsTransparent = true
+        panel.level = .floating
+        panel.hidesOnDeactivate = false
+        panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary, .canJoinAllApplications]
+
+        let content = NSHostingController(rootView: PendingRequestsView(
+            authenticationHandler: handler, reviewID: id, window: panel
+        ))
+        panel.contentViewController = content
+        panel.setContentSize(content.sizeThatFits(in: NSSize(width: 660, height: 600)))
+        panel.center()
+        panel.orderFrontRegardless()
+    }
+}
+
+private struct PendingRequestsView: View {
 
     let authenticationHandler: AuthenticationHandler
     let reviewID: UUID
-    let focus: ReviewFocus
-    @Environment(\.dismissWindow) private var dismiss
+    weak var window: NSWindow?
     @Environment(\.settingsStore) private var settingsStore
 
     var body: some View {
@@ -23,7 +74,7 @@ struct PendingRequestsView: View {
                         Divider()
                     }
                     RequestReview(
-                        review: review, handler: authenticationHandler,
+                        review: review, handler: authenticationHandler, window: window,
                         selection: authenticationHandler.suggestedApproval(for: review.reference)
                     )
                 }
@@ -33,14 +84,8 @@ struct PendingRequestsView: View {
         // Fit short reviews to their contents and scroll longer queues.
         .frame(minWidth: 620, maxHeight: 600)
         .fixedSize(horizontal: false, vertical: true)
-        .background {
-            ReviewWindowFocus(focus: focus) { authenticationHandler.reviewID == reviewID }
-        }
         .onChange(of: authenticationHandler.reviewID, initial: true) { _, current in
-            if current != reviewID {
-                focus.finish(reviewID)
-                dismiss()
-            }
+            if current != reviewID { window?.close() }
         }
         .onAppear {
             #if !SECRETIVE_LOCAL
@@ -52,8 +97,6 @@ struct PendingRequestsView: View {
             #endif
         }
         .onDisappear {
-            focus.finish(reviewID)
-            authenticationHandler.closeReview(reviewID)
             #if !SECRETIVE_LOCAL
             guard settingsStore.showDockItemWithPendingRequestsScreen else { return }
             var process = ProcessSerialNumber(highLongOfPSN: 0, lowLongOfPSN: UInt32(kCurrentProcess))
@@ -63,111 +106,10 @@ struct PendingRequestsView: View {
     }
 }
 
-/// Capture the user's app before SwiftUI opens the window. The process asking
-/// for a signature may be a background job in an entirely different app.
-@MainActor final class ReviewFocus {
-    weak var window: NSWindow?
-    private var reviewID: UUID?
-    private var previous: NSRunningApplication?
-    private var appChanges: AnyCancellable?
-    private var reactivation: AnyCancellable?
-
-    func begin(_ id: UUID) {
-        reset()
-        guard let app = NSWorkspace.shared.frontmostApplication, app != .current else { return }
-        reviewID = id
-        previous = app
-
-        // Keep listening after SwiftUI dismisses the review. A switch to a
-        // regular app supersedes our handoff, even while the panel closes.
-        appChanges = NSWorkspace.shared.notificationCenter
-            .publisher(for: NSWorkspace.didActivateApplicationNotification)
-            .sink { [weak self] note in
-                guard let self, self.reviewID == id, self.window != nil || self.reactivation != nil,
-                      let active = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
-                      active != .current, active.activationPolicy == .regular else { return }
-                self.reset()
-            }
-    }
-
-    func finish(_ id: UUID) {
-        guard reviewID == id, reactivation == nil else { return }
-        guard let window else { return reset() }
-        if NSApp.isActive {
-            guard window.isKeyWindow || NSApp.keyWindow == nil else { return reset() }
-            return restore()
-        }
-
-        // LocalAuthentication can finish before macOS gives our app focus
-        // back. By then the review window may already have been destroyed.
-        // Expire the handoff if macOS doesn't come back promptly. A later
-        // manual activation of Secretive should stay in Secretive.
-        reactivation = NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)
-            .first()
-            .timeout(.seconds(2), scheduler: RunLoop.main)
-            .receive(on: RunLoop.main)
-            .sink { [weak self] _ in
-                if self?.reviewID == id { self?.reset() }
-            } receiveValue: { [weak self] _ in
-                guard let self, self.reviewID == id else { return }
-                self.restore()
-            }
-    }
-
-    private func restore() {
-        let target = previous
-        reset()
-        guard NSApp.isActive, let target, !target.isTerminated, !target.isHidden else { return }
-        NSApp.yieldActivation(to: target)
-        target.activate(options: [])
-    }
-
-    private func reset() {
-        appChanges = nil
-        reactivation = nil
-        reviewID = nil
-        previous = nil
-        window = nil
-    }
-}
-
-/// SwiftUI may call onAppear before the review has a window. Bring forward
-/// just this window once, after attachment, even if another app was active.
-private struct ReviewWindowFocus: NSViewRepresentable {
-    let focus: ReviewFocus
-    let isCurrent: () -> Bool
-
-    func makeNSView(context: Context) -> FocusView {
-        let view = FocusView()
-        view.focus = focus
-        view.isCurrent = isCurrent
-        return view
-    }
-
-    func updateNSView(_ nsView: FocusView, context: Context) {}
-
-    final class FocusView: NSView {
-        weak var focus: ReviewFocus?
-        var isCurrent: (() -> Bool)?
-
-        override func viewDidMoveToWindow() {
-            super.viewDidMoveToWindow()
-            Task { @MainActor [weak self] in
-                guard let self, self.isCurrent?() == true, let window = unsafe self.window else { return }
-                self.isCurrent = nil
-                self.focus?.window = window
-                window.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary, .canJoinAllApplications]
-                NSApp.activate()
-                window.makeKeyAndOrderFront(nil)
-                if !NSApp.isActive { window.orderFrontRegardless() }
-            }
-        }
-    }
-}
-
 private struct RequestReview: View {
     let review: AuthenticationHandler.Review
     let handler: AuthenticationHandler
+    weak var window: NSWindow?
     @State var selection: ApprovalSelection?
     @State private var accessError: String?
 
@@ -352,7 +294,7 @@ private struct RequestReview: View {
     }
 
     private func requestAccess(to process: SigningRequestProvenance.Process) async {
-        guard let window = NSApp.keyWindow else { return }
+        guard let window else { return }
         accessError = nil
         let request = first
         let picker = ExecutablePicker(path: process.path)

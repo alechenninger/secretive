@@ -55,7 +55,7 @@ if [[ "$base" == local.secretive.test ]]; then
         "$exe" check-review
     fi
     if [[ "$1" == --test-focus ]]; then
-        "$exe" check-switch
+        "$exe" check-focus
         "$exe" check-prompt
     fi
     /usr/bin/python3 Local/sign.py "$exe"
