@@ -28,6 +28,11 @@ struct ContentView: View {
 
     var body: some View {
         VStack {
+            #if SECRETIVE_LOCAL
+            if let error = EnvironmentValues.localStore.loadError {
+                Text(error).foregroundStyle(.red).padding()
+            }
+            #endif
             if storeList.anyAvailable {
                 StoreListView(selection: $selection)
             } else {

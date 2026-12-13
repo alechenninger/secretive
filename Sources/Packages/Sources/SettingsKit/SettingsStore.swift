@@ -2,6 +2,9 @@ import Foundation
 import Observation
 import Security
 import OSLog
+#if SECRETIVE_LOCAL
+import SecretKit
+#endif
 
 // Setting store backed by macOS keychain for stronger guarantees around ownership/other-process-modification than UserDefaults offers.
 @Observable @MainActor public final class SettingsStore: Sendable {
@@ -16,6 +19,10 @@ import OSLog
     subscript<SettingsKeyType: SettingsKey>(_ key: SettingsKeyType.Type) -> SettingsKeyType.Value {
         get {
             _ = state[ObjectIdentifier(key)]
+            #if SECRETIVE_LOCAL
+            let records = LocalKeychain<SettingValue<SettingsKeyType.Value>>("settings")
+            return (try? records.read(String(describing: key)).value) ?? SettingsKeyType.defaultValue
+            #else
             let queryAttributes = KeychainDictionary([
                 kSecClass: Constants.keyClass,
                 kSecAttrService: Constants.keyTag,
@@ -31,9 +38,19 @@ import OSLog
             let decoder = JSONDecoder()
             guard let data = typed[kSecValueData] as? Data else { return SettingsKeyType.defaultValue }
             return (try? decoder.decode(SettingValue<SettingsKeyType.Value>.self, from: data).value) ?? SettingsKeyType.defaultValue
+            #endif
         }
         set {
             do {
+                #if SECRETIVE_LOCAL
+                let records = LocalKeychain<SettingValue<SettingsKeyType.Value>>("settings")
+                let id = String(describing: key)
+                do {
+                    try records.add(SettingValue(value: newValue), id: id)
+                } catch let error as SecretKit.KeychainError where error.statusCode == errSecDuplicateItem {
+                    try records.update(SettingValue(value: newValue), id: id)
+                }
+                #else
                 let data = try JSONEncoder().encode(SettingValue(value: newValue))
                 let keychainAttributes = KeychainDictionary([
                     kSecClass: Constants.keyClass,
@@ -63,6 +80,7 @@ import OSLog
                 default:
                     throw KeychainError(statusCode: status)
                 }
+                #endif
                 state[ObjectIdentifier(key)] = UUID()
             } catch {
                 logger.error("Error updating key: \(String(describing: SettingsKeyType.self), privacy: .public): \(error.localizedDescription.debugDescription, privacy: .public)")

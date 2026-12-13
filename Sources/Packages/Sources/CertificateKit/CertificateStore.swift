@@ -8,9 +8,14 @@ import SecretKit
 
     public private(set) var certificates: [Certificate] = []
 
+    #if SECRETIVE_LOCAL
+    private let localCertificates = LocalKeychain<Certificate>("certificates")
+    #endif
+
     /// Initializes a Store.
     public init() {
         loadCertificates()
+        #if !SECRETIVE_LOCAL
         Task {
             for await note in DistributedNotificationCenter.default().notifications(named: .certificateStoreUpdated) {
                 guard Constants.notificationToken != (note.object as? String) else {
@@ -20,6 +25,7 @@ import SecretKit
                 loadCertificates()
             }
         }
+        #endif
     }
 
     public func reloadCertificates() {
@@ -28,11 +34,20 @@ import SecretKit
         loadCertificates()
         if certificates != before {
             NotificationCenter.default.post(name: .certificateStoreReloaded, object: self)
+            #if !SECRETIVE_LOCAL
             DistributedNotificationCenter.default().postNotificationName(.certificateStoreUpdated, object: Constants.notificationToken, deliverImmediately: true)
+            #endif
         }
     }
 
     public func save(certificate: Certificate) throws {
+        #if SECRETIVE_LOCAL
+        do {
+            try localCertificates.add(certificate, id: certificate.id)
+        } catch let error as KeychainError where error.statusCode == errSecDuplicateItem {
+            // The certificate was already imported.
+        }
+        #else
         let attributes = try JSONEncoder().encode(certificate.openSSHCertificate)
         let keychainAttributes = KeychainDictionary([
             kSecClass: Constants.keyClass,
@@ -48,10 +63,14 @@ import SecretKit
         if status != errSecSuccess && status != errSecDuplicateItem {
             throw KeychainError(statusCode: status)
         }
+        #endif
         reloadCertificates()
     }
 
     public func delete(certificate: Certificate) throws {
+        #if SECRETIVE_LOCAL
+        try localCertificates.delete(certificate.id)
+        #else
         let deleteAttributes = KeychainDictionary([
             kSecClass: Constants.keyClass,
             kSecAttrService: Constants.keyTag,
@@ -62,10 +81,14 @@ import SecretKit
         if status != errSecSuccess {
             throw KeychainError(statusCode: status)
         }
+        #endif
         reloadCertificates()
     }
 
     public func update(certificate: Certificate) throws {
+        #if SECRETIVE_LOCAL
+        try localCertificates.update(certificate, id: certificate.id)
+        #else
         let updateQuery = KeychainDictionary([
             kSecClass: Constants.keyClass,
             kSecAttrService: Constants.keyTag,
@@ -81,6 +104,7 @@ import SecretKit
         if status != errSecSuccess {
             throw KeychainError(statusCode: status)
         }
+        #endif
         reloadCertificates()
     }
 
@@ -95,6 +119,9 @@ extension CertificateStore {
 
     /// Loads all certificates from the store.
     private func loadCertificates() {
+        #if SECRETIVE_LOCAL
+        let stored = (try? localCertificates.all().map { $0.1 }) ?? []
+        #else
         let queryAttributes = KeychainDictionary([
             kSecClass: Constants.keyClass,
             kSecAttrService: Constants.keyTag,
@@ -107,7 +134,7 @@ extension CertificateStore {
         unsafe SecItemCopyMatching(queryAttributes, &untyped)
         guard let typed = untyped as? [[CFString: Any]] else { return }
         let decoder = JSONDecoder()
-        let wrapped: [Certificate] = typed.compactMap {
+        let stored: [Certificate] = typed.compactMap {
             do {
                 guard let data = $0[kSecValueData] as? Data,
                       let attributesData = $0[kSecAttrGeneric] as? Data else {
@@ -118,14 +145,8 @@ extension CertificateStore {
                 return nil
             }
         }
-            .filter {
-                if let validityRange = $0.validityRange {
-                    validityRange.contains(Date())
-                } else {
-                    true
-                }
-            }
-
+        #endif
+        let wrapped = stored.filter { $0.validityRange?.contains(Date()) ?? true }
         certificates.append(contentsOf: wrapped)
     }
 

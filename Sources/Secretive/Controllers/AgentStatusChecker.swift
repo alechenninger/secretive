@@ -30,8 +30,13 @@ import Common
     }
 
     func check() {
+        #if SECRETIVE_LOCAL
+        process = .current
+        running = FileManager.default.fileExists(atPath: URL.socketPath)
+        #else
         process = instanceSecretAgentProcess
         running = process != nil
+        #endif
     }
 
     // All processes, including ones from older versions, etc

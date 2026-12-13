@@ -56,18 +56,22 @@ struct PendingRequestsView: View {
             if current != reviewID { dismiss() }
         }
         .onAppear {
+            #if !SECRETIVE_LOCAL
             if settingsStore.showDockItemWithPendingRequestsScreen {
                 var process = ProcessSerialNumber(highLongOfPSN: 0, lowLongOfPSN: UInt32(kCurrentProcess))
                 unsafe TransformProcessType(&process, ProcessApplicationTransformState(kProcessTransformToForegroundApplication))
                 NSApplication.shared.dockTile.display()
             }
+            #endif
             NSApplication.shared.activate()
         }
         .onDisappear {
             authenticationHandler.closeReview(reviewID)
+            #if !SECRETIVE_LOCAL
             guard settingsStore.showDockItemWithPendingRequestsScreen else { return }
             var process = ProcessSerialNumber(highLongOfPSN: 0, lowLongOfPSN: UInt32(kCurrentProcess))
             unsafe TransformProcessType(&process, ProcessApplicationTransformState(kProcessTransformToBackgroundApplication))
+            #endif
         }
     }
 }

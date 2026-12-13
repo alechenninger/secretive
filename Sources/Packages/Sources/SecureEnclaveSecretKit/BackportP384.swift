@@ -22,6 +22,18 @@ extension CryptoKit.SecureEnclave {
                     public let dataRepresentation: Data
 
                     public init(accessControl: SecAccessControl) throws {
+                        #if SECRETIVE_LOCAL
+                        // Only the wrapped token is persisted, in the login Keychain.
+                        let attributes = KeychainDictionary([
+                            kSecAttrKeyType: kSecAttrKeyTypeECSECPrimeRandom,
+                            kSecAttrKeySizeInBits: 384,
+                            kSecAttrTokenID: kSecAttrTokenIDSecureEnclave,
+                            kSecPrivateKeyAttrs: [
+                                kSecAttrIsPermanent: false,
+                                kSecAttrAccessControl: accessControl
+                            ]
+                        ])
+                        #else
                         let id = UUID().uuidString
                         let attributes = KeychainDictionary([
                             kSecAttrLabel: id,
@@ -36,6 +48,7 @@ extension CryptoKit.SecureEnclave {
                             ]
                         ])
 
+                        #endif
                         var createKeyError: SecurityError?
                         let keypair = unsafe SecKeyCreateRandomKey(attributes, &createKeyError)
                         if let error = unsafe createKeyError {
@@ -44,15 +57,38 @@ extension CryptoKit.SecureEnclave {
                         guard let keypair = keypair, let publicKeySecRef = SecKeyCopyPublicKey(keypair) else {
                             throw KeychainError(statusCode: nil)
                         }
-                        let createdAttributes = SecKeyCopyAttributes(keypair) as! [CFString: Any]
-                        let publicKeyAttributes = SecKeyCopyAttributes(publicKeySecRef) as! [CFString: Any]
-                        let publicKey = publicKeyAttributes[kSecValueData] as! Data
+                        guard let createdAttributes = SecKeyCopyAttributes(keypair) as? [CFString: Any],
+                              let token = unsafe createdAttributes[Constants.tokenObjectID] as? Data,
+                              let publicKey = SecKeyCopyExternalRepresentation(publicKeySecRef, nil) as Data? else {
+                            throw CouldNotLoadKeyError()
+                        }
                         self.publicKey = try .init(x963Representation: publicKey)
                         self.key = keypair
-                        self.dataRepresentation = unsafe createdAttributes[Constants.tokenObjectID] as! Data
+                        self.dataRepresentation = token
                     }
 
                     public init(dataRepresentation: Data, authenticationContext: LAContext? = nil) throws {
+                        #if SECRETIVE_LOCAL
+                        // The token is device-bound. Never retry without the caller's
+                        // authentication context or fall back to a software EC key.
+                        var parameters: [CFString: Any] = [
+                            kSecAttrKeyClass: kSecAttrKeyClassPrivate,
+                            kSecAttrKeyType: kSecAttrKeyTypeECSECPrimeRandom,
+                            kSecAttrKeySizeInBits: 384,
+                            kSecAttrTokenID: kSecAttrTokenIDSecureEnclave,
+                            unsafe Constants.tokenObjectID: dataRepresentation
+                        ]
+                        parameters[kSecUseAuthenticationContext] = authenticationContext
+                        var error: SecurityError?
+                        guard let matching = unsafe SecKeyCreateWithData(dataRepresentation as CFData, parameters as CFDictionary, &error),
+                              let attributes = SecKeyCopyAttributes(matching) as? [CFString: Any],
+                              attributes[kSecAttrTokenID] as? String == kSecAttrTokenIDSecureEnclave as String,
+                              unsafe attributes[Constants.tokenObjectID] as? Data == dataRepresentation,
+                              let publicKeySecRef = SecKeyCopyPublicKey(matching) else {
+                            if let error = unsafe error { throw unsafe error.takeRetainedValue() as Error }
+                            throw CouldNotLoadKeyError()
+                        }
+                        #else
                         var mutableAttributes: [CFString: Any] = [
                             kSecClass: kSecClassKey,
                             kSecAttrKeyClass: kSecAttrKeyClassPrivate,
@@ -78,9 +114,11 @@ extension CryptoKit.SecureEnclave {
                               }),
                               let publicKeySecRef = SecKeyCopyPublicKey(matching)
                         else { throw CouldNotLoadKeyError() }
+                        #endif
                         key = matching
-                        let publicKeyAttributes = SecKeyCopyAttributes(publicKeySecRef) as! [CFString: Any]
-                        let publicKey = publicKeyAttributes[kSecValueData] as! Data
+                        guard let publicKey = SecKeyCopyExternalRepresentation(publicKeySecRef, nil) as Data? else {
+                            throw CouldNotLoadKeyError()
+                        }
                         self.publicKey = try .init(x963Representation: publicKey)
                         self.dataRepresentation = dataRepresentation
                     }

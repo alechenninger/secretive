@@ -6,7 +6,11 @@ import SecretKit
 extension URL {
 
     public static var agentHomeURL: URL {
+        #if SECRETIVE_LOCAL
+        URL.homeDirectory
+        #else
         URL(fileURLWithPath: URL.homeDirectory.path().replacingOccurrences(of: Bundle.hostBundleID, with: Bundle.agentBundleID))
+        #endif
     }
 
     public static var socketPath: String {

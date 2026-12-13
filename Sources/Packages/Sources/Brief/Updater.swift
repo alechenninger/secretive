@@ -34,6 +34,7 @@ import XPCWrappers
     ) {
         self.osVersion = osVersion
         self.currentVersion = currentVersion
+        #if !SECRETIVE_LOCAL
         _ = Task {
             if checkOnLaunch {
                 try await checkForUpdates()
@@ -43,6 +44,7 @@ import XPCWrappers
                 try await checkForUpdates()
             }
         }
+        #endif
     }
 
     /// Manually trigger an update check.

@@ -6,11 +6,17 @@ import Brief
 import CertificateKit
 import SettingsKit
 
+#if !LOCAL_SMOKE_TEST
 @main
+#endif
 struct Secretive: App {
 
     @Environment(\.agentLaunchController) var agentLaunchController
     @Environment(\.justUpdatedChecker) var justUpdatedChecker
+
+    #if SECRETIVE_LOCAL
+    private let agent = SecretAgent()
+    #endif
 
     @SceneBuilder var body: some Scene {
         WindowGroup {
@@ -18,6 +24,7 @@ struct Secretive: App {
                 .environment(EnvironmentValues._secretStoreList)
                 .environment(EnvironmentValues._certificateStore)
                 .environment(EnvironmentValues._settingsStore)
+                #if !SECRETIVE_LOCAL
                 .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
                     Task {
                         @AppStorage("defaultsHasRunSetup") var hasRunSetup = false
@@ -31,6 +38,7 @@ struct Secretive: App {
                         }
                     }
                 }
+                #endif
         }
         .commands {
             AppCommands()
@@ -44,6 +52,9 @@ struct Secretive: App {
         }
         .windowStyle(.hiddenTitleBar)
         .windowResizability(.contentSize)
+        #if SECRETIVE_LOCAL
+        agent
+        #endif
         Settings {
             SettingsView()
         }
@@ -95,21 +106,29 @@ private enum Constants {
 
 extension EnvironmentValues {
 
+    #if SECRETIVE_LOCAL
+    @MainActor static let localStore = SecureEnclave.Store()
+    #endif
+
     // This is injected through .environment modifier below instead of @Entry for performance reasons (basially, restrictions around init/mainactor causing delay in loading secrets/"empty screen" blip).
-    @MainActor fileprivate static let _secretStoreList: SecretStoreList = {
+    @MainActor static let _secretStoreList: SecretStoreList = {
         let list = SecretStoreList()
+        #if SECRETIVE_LOCAL
+        let cryptoKit = localStore
+        #else
         let cryptoKit = SecureEnclave.Store()
         let cryptoKitMigrator = SecureEnclave.CryptoKitMigrator()
         try? cryptoKitMigrator.migrate(to: cryptoKit)
+        #endif
         list.add(store: cryptoKit)
         list.add(store: SmartCard.Store())
         return list
     }()
 
-    @MainActor fileprivate static let _certificateStore = CertificateStore()
-    @MainActor fileprivate static let _settingsStore = SettingsStore()
+    @MainActor static let _certificateStore = CertificateStore()
+    @MainActor static let _settingsStore = SettingsStore()
 
-    private static let _agentLaunchController = AgentLaunchController()
+    static let _agentLaunchController = AgentLaunchController()
     @Entry var agentLaunchController: any AgentLaunchControllerProtocol = _agentLaunchController
 
     private static let _updater: any UpdaterProtocol = {

@@ -12,9 +12,12 @@ public final class XPCServiceDelegate: NSObject, NSXPCListenerDelegate {
         newConnection.exportedInterface = NSXPCInterface(with: (any _XPCProtocol).self)
         let exportedObject = exportedObject
         newConnection.exportedObject = exportedObject
-#if !DEBUG
+        #if SECRETIVE_LOCAL
+        guard let requirement = try? LocalPeer.host() else { return false }
+        newConnection.setCodeSigningRequirement(requirement)
+        #elseif !DEBUG
         newConnection.setCodeSigningRequirement("anchor apple generic and certificate leaf[subject.OU] = \"Z72PRUAWF6\"")
-#endif
+        #endif
         newConnection.resume()
         return true
     }

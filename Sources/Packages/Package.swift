@@ -81,7 +81,7 @@ let package = Package(
         ),
         .target(
             name: "SettingsKit",
-            dependencies: [],
+            dependencies: ["SecretKit"],
             resources: [localization],
             swiftSettings: swiftSettings,
         ),

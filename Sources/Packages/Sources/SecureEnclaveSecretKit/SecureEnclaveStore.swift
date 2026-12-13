@@ -19,9 +19,20 @@ extension SecureEnclave {
         public let id = UUID()
         public let name = String(localized: .secureEnclave)
 
+        #if SECRETIVE_LOCAL
+        private struct LocalKey: Codable {
+            let name: String
+            let attributes: Attributes
+            let token: Data
+        }
+        private let localKeys = LocalKeychain<LocalKey>("keys")
+        @MainActor public private(set) var loadError: String?
+        #endif
+
         /// Initializes a Store.
         @MainActor public init() {
             loadSecrets()
+            #if !SECRETIVE_LOCAL
             Task {
                 for await note in DistributedNotificationCenter.default().notifications(named: .secretStoreUpdated) {
                     guard Constants.notificationToken != (note.object as? String) else {
@@ -31,6 +42,7 @@ extension SecureEnclave {
                     reloadSecrets()
                 }
             }
+            #endif
         }
 
         // MARK: - Public API
@@ -38,6 +50,12 @@ extension SecureEnclave {
         // MARK: SecretStore
         
         public func sign(data: Data, with secret: Secret, for provenance: SigningRequestProvenance, target: SigningRequestTarget?, context: LAContext?) async throws -> Data {
+            #if SECRETIVE_LOCAL
+            let record = try localKeys.read(secret.id)
+            guard record.attributes == secret.attributes else { throw MissingAttributesError() }
+            let attributes = record.attributes
+            let keyData = record.token
+            #else
             let queryAttributes = KeychainDictionary([
                 kSecClass: Constants.keyClass,
                 kSecAttrService: Constants.keyTag,
@@ -60,12 +78,15 @@ extension SecureEnclave {
             }
             let attributes = try JSONDecoder().decode(Attributes.self, from: attributesData)
 
+            #endif
             switch attributes.keyType {
             case .ecdsa256:
                 let key = try CryptoKit.SecureEnclave.P256.Signing.PrivateKey(dataRepresentation: keyData, authenticationContext: context)
+                guard key.publicKey.x963Representation == secret.publicKey else { throw MissingAttributesError() }
                 return try key.signature(for: data).rawRepresentation
             case .ecdsa384:
                 let key = try CryptoKit.SecureEnclave.Backport.P384.Signing.PrivateKey(dataRepresentation: keyData, authenticationContext: context)
+                guard key.publicKey.x963Representation == secret.publicKey else { throw MissingAttributesError() }
                 return try key.signature(for: data).rawRepresentation
             case .mldsa65:
                 guard #available(macOS 26.0, *)  else { throw UnsupportedAlgorithmError() }
@@ -87,7 +108,9 @@ extension SecureEnclave {
             loadSecrets()
             if secrets != before {
                 NotificationCenter.default.post(name: .secretStoreReloaded, object: self)
+                #if !SECRETIVE_LOCAL
                 DistributedNotificationCenter.default().postNotificationName(.secretStoreUpdated, object: Constants.notificationToken, deliverImmediately: true)
+                #endif
             }
         }
 
@@ -149,6 +172,9 @@ extension SecureEnclave {
         }
 
         public func delete(secret: Secret) async throws {
+            #if SECRETIVE_LOCAL
+            try localKeys.delete(secret.id)
+            #else
             let deleteAttributes = KeychainDictionary([
                 kSecClass: Constants.keyClass,
                 kSecAttrService: Constants.keyTag,
@@ -159,10 +185,19 @@ extension SecureEnclave {
             if status != errSecSuccess {
                 throw KeychainError(statusCode: status)
             }
+            #endif
             await reloadSecrets()
         }
 
         public func update(secret: Secret, name: String, attributes: Attributes) async throws {
+            #if SECRETIVE_LOCAL
+            let previous = try localKeys.read(secret.id)
+            guard previous.attributes.keyType == attributes.keyType,
+                  previous.attributes.authentication == attributes.authentication else {
+                throw Attributes.UnsupportedOptionError()
+            }
+            try localKeys.update(LocalKey(name: name, attributes: attributes, token: previous.token), id: secret.id)
+            #else
             let updateQuery = KeychainDictionary([
                 kSecClass: Constants.keyClass,
                 kSecAttrAccount: secret.id,
@@ -179,6 +214,7 @@ extension SecureEnclave {
             if status != errSecSuccess {
                 throw KeychainError(statusCode: status)
             }
+            #endif
             await reloadSecrets()
         }
         
@@ -208,6 +244,24 @@ extension SecureEnclave.Store {
 
     /// Loads all secrets from the store.
     @MainActor private func loadSecrets() {
+        #if SECRETIVE_LOCAL
+        loadError = nil
+        let records: [(String, LocalKey)]
+        do {
+            records = try localKeys.all()
+        } catch {
+            loadError = "Could not read the login Keychain. Check access for Secretive Local and reopen the app."
+            return
+        }
+        let wrapped: [SecureEnclave.Secret] = records.compactMap { id, record in
+            do {
+                return try restore(id: id, name: record.name, attributes: record.attributes, keyData: record.token)
+            } catch {
+                loadError = "A Secure Enclave key could not be restored. Its Keychain record has been preserved."
+                return nil
+            }
+        }
+        #else
         let queryAttributes = KeychainDictionary([
             kSecClass: Constants.keyClass,
             kSecAttrService: Constants.keyTag,
@@ -223,36 +277,41 @@ extension SecureEnclave.Store {
             do {
                 let name = $0[kSecAttrLabel] as? String ?? String(localized: "unnamed_secret")
                 guard let attributesData = $0[kSecAttrGeneric] as? Data,
-                let id = $0[kSecAttrAccount] as? String else {
+                      let id = $0[kSecAttrAccount] as? String,
+                      let keyData = $0[kSecValueData] as? Data else {
                     throw MissingAttributesError()
                 }
                 let attributes = try JSONDecoder().decode(Attributes.self, from: attributesData)
-                let keyData = $0[kSecValueData] as! Data
-                let publicKey: Data
-                switch attributes.keyType {
-                case .ecdsa256:
-                    let key = try CryptoKit.SecureEnclave.P256.Signing.PrivateKey(dataRepresentation: keyData)
-                    publicKey = key.publicKey.x963Representation
-                case .ecdsa384:
-                    let key = try CryptoKit.SecureEnclave.Backport.P384.Signing.PrivateKey(dataRepresentation: keyData)
-                    publicKey = key.publicKey.x963Representation
-                case .mldsa65:
-                    guard #available(macOS 26.0, *)  else { throw UnsupportedAlgorithmError() }
-                    let key = try CryptoKit.SecureEnclave.MLDSA65.PrivateKey(dataRepresentation: keyData)
-                    publicKey = key.publicKey.rawRepresentation
-                case .mldsa87:
-                    guard #available(macOS 26.0, *)  else { throw UnsupportedAlgorithmError() }
-                    let key = try CryptoKit.SecureEnclave.MLDSA87.PrivateKey(dataRepresentation: keyData)
-                    publicKey = key.publicKey.rawRepresentation
-                default:
-                    throw UnsupportedAlgorithmError()
-                }
-                return SecureEnclave.Secret(id: id, name: name, publicKey: publicKey, attributes: attributes)
+                return try restore(id: id, name: name, attributes: attributes, keyData: keyData)
             } catch {
                 return nil
             }
         }
+        #endif
         secrets.append(contentsOf: wrapped)
+    }
+
+    private func restore(id: String, name: String, attributes: Attributes, keyData: Data) throws -> SecureEnclave.Secret {
+        let publicKey: Data
+        switch attributes.keyType {
+        case .ecdsa256:
+            let key = try CryptoKit.SecureEnclave.P256.Signing.PrivateKey(dataRepresentation: keyData)
+            publicKey = key.publicKey.x963Representation
+        case .ecdsa384:
+            let key = try CryptoKit.SecureEnclave.Backport.P384.Signing.PrivateKey(dataRepresentation: keyData)
+            publicKey = key.publicKey.x963Representation
+        case .mldsa65:
+            guard #available(macOS 26.0, *)  else { throw UnsupportedAlgorithmError() }
+            let key = try CryptoKit.SecureEnclave.MLDSA65.PrivateKey(dataRepresentation: keyData)
+            publicKey = key.publicKey.rawRepresentation
+        case .mldsa87:
+            guard #available(macOS 26.0, *)  else { throw UnsupportedAlgorithmError() }
+            let key = try CryptoKit.SecureEnclave.MLDSA87.PrivateKey(dataRepresentation: keyData)
+            publicKey = key.publicKey.rawRepresentation
+        default:
+            throw UnsupportedAlgorithmError()
+        }
+        return SecureEnclave.Secret(id: id, name: name, publicKey: publicKey, attributes: attributes)
     }
 
     /// Saves a public key.
@@ -263,8 +322,11 @@ extension SecureEnclave.Store {
     /// - Note: Despite the name, the "Data" of the key is _not_ actual key material. This is an opaque data representation that the SEP can manipulate.
     @discardableResult
     func saveKey(_ key: Data, name: String, attributes: Attributes) throws -> String {
-        let encodedAttributes = try JSONEncoder().encode(attributes)
         let id = UUID().uuidString
+        #if SECRETIVE_LOCAL
+        try localKeys.add(LocalKey(name: name, attributes: attributes, token: key), id: id)
+        #else
+        let encodedAttributes = try JSONEncoder().encode(attributes)
         let accessibility = switch attributes.authentication {
         case .biometryCurrent, .presenceRequired, .notRequiredWhileUnlocked, .unknown:
             kSecAttrAccessibleWhenUnlockedThisDeviceOnly
@@ -285,6 +347,7 @@ extension SecureEnclave.Store {
         if status != errSecSuccess {
             throw KeychainError(statusCode: status)
         }
+        #endif
         return id
     }
     

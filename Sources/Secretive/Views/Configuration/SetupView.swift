@@ -13,12 +13,26 @@ struct SetupView: View {
     @State var updates = false
     @State var integrations = false
     var allDone: Bool {
+        #if SECRETIVE_LOCAL
+        true
+        #else
         installed && updates && integrations
+        #endif
     }
 
     var body: some View {
         VStack {
             VStack(alignment: .leading, spacing: 0) {
+                #if SECRETIVE_LOCAL
+                StepView(
+                    title: "Secretive Local",
+                    description: "The SSH agent runs inside this app. Close the window to keep it running.",
+                    detail: "Build updates from your checkout. macOS may ask for Keychain access after an update.",
+                    systemImage: "lock.laptopcomputer"
+                ) {
+                    LoginItemToggle()
+                }
+                #else
                 StepView(
                     title: .setupAgentTitle,
                     description: .setupAgentDescription,
@@ -50,6 +64,7 @@ struct SetupView: View {
                         updates = true
                     }
                 }
+                #endif
                 Divider()
                 StepView(
                     title: .setupIntegrationsTitle,

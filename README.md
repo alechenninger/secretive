@@ -45,6 +45,12 @@ For Macs without Secure Enclaves, you can configure a Smart Card (such as a Yubi
 
 ### Installation
 
+#### Personal build of this fork
+
+For a local installation without an Apple Developer account, see [Secretive Local](Local/README.md).
+It runs the agent inside the sandboxed app and uses its own login Keychain records.
+Create new keys in the local app and keep the original agent available until you have tested every destination.
+
 #### Direct Download
 
 You can download the latest release over on the [Releases Page](https://github.com/maxgoedjen/secretive/releases)

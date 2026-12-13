@@ -46,6 +46,9 @@ You shouldn't, for a piece of software like this. Secretive, by design, has an a
 
 ### I want to build Secretive from source
 
+This fork also includes [a local build for a single Mac](Local/README.md). It uses ad-hoc signing,
+has a separate SSH socket, and cannot read the prebuilt version’s Secure Enclave keys.
+
 Awesome! Just bear in mind that because an app only has access to the keychain items that it created, if you have secrets that you created with the prebuilt version of Secretive, you'll be unable to access them using your own custom build (since you'll have changed the bundled ID).
 
 ### What's this network request to GitHub?

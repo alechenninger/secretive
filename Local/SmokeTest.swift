@@ -1,0 +1,127 @@
+// Compiled only in the disposable, separately identified local test app.
+import Foundation
+import CryptoKit
+import LocalAuthentication
+import SecretKit
+import SecureEnclaveSecretKit
+import SettingsKit
+import CertificateKit
+import Common
+import SSHProtocolKit
+import SecretAgentKit
+
+@main
+enum SmokeTest {
+    @MainActor static func main() async throws {
+        precondition(Bundle.main.bundleIdentifier == "local.secretive.test.Host")
+        precondition(URL.socketPath == URL.homeDirectory.appending(component: "socket.ssh").path())
+        let store = SecureEnclaveSecretKit.SecureEnclave.Store()
+        let settings = SettingsStore()
+        let certificates = CertificateStore()
+        var policies: [AuthenticationRequirement] = [.notRequiredAfterFirstUnlock]
+        if !CommandLine.arguments.contains("--test-locked") { policies.append(.presenceRequired) }
+        switch CommandLine.arguments.last {
+        case "create":
+            precondition(store.secrets.isEmpty)
+            for policy in policies {
+                let key = try await store.create(name: "Disposable", attributes: .init(keyType: .ecdsa384, authentication: policy))
+                try await store.update(secret: key, name: policy.rawValue, attributes: key.attributes)
+            }
+            let publicKey = OpenSSHCertificate.PublicKey(keyType: "ecdsa-sha2-nistp384", curveName: "nistp384", data: store.secrets[0].publicKey)
+            let certificate = OpenSSHCertificate(type: .ecdsa384, name: "test", data: Data([1]), publicKey: publicKey,
+                principals: [], keyID: "test", serial: 1, criticalOptions: [], extensions: [], signingKey: publicKey)
+            var record = Certificate(openSSHCertificate: certificate, rawData: Data([1, 2, 3]))
+            try certificates.save(certificate: record)
+            record.openSSHCertificate.name = "renamed"
+            try certificates.update(certificate: record)
+            settings.multipleRequestScreenCountThreshold = 6
+            settings.multipleRequestScreenCountThreshold = 7
+            print("Created and renamed P-384 key")
+        case "verify":
+            precondition(settings.multipleRequestScreenCountThreshold == 7)
+            precondition(certificates.certificates.map { $0.name } == ["renamed"])
+            try certificates.delete(certificate: certificates.certificates[0])
+            precondition(certificates.certificates.isEmpty)
+            precondition(Set(store.secrets.map { $0.authenticationRequirement }) == Set(policies))
+            print("Verified settings and certificate persistence")
+            let message = Data("Local P-384 signing test".utf8)
+            let origin = SigningRequestProvenance(root: .init(pid: 1, processName: "SmokeTest", appName: nil, iconURL: nil, path: "", validSignature: false, parentPID: nil))
+            for key in store.secrets {
+                precondition(key.name == key.authenticationRequirement.rawValue)
+                let context = LAContext()
+                context.interactionNotAllowed = true
+                do {
+                    let signature = try await store.sign(data: message, with: key, for: origin, target: nil, context: context)
+                    precondition(key.authenticationRequirement == .notRequiredAfterFirstUnlock)
+                    let pub = try P384.Signing.PublicKey(x963Representation: key.publicKey)
+                    let parsed = try P384.Signing.ECDSASignature(rawRepresentation: signature)
+                    precondition(pub.isValidSignature(parsed, for: message))
+                    print("Verified P-384 signature after relaunch")
+                } catch let error as SigningError {
+                    guard key.authenticationRequirement == .presenceRequired else { throw error }
+                    try verifyNoninteractiveDenial(error)
+                }
+            }
+            if CommandLine.arguments.contains("--test-locked") {
+                try verifyPresenceWhileLocked(message)
+            }
+            let parser = try await XPCAgentInputParser()
+            guard case .requestIdentities = try await parser.parse(data: Data([0, 0, 0, 1, 11])) else {
+                fatalError("Unexpected SSH agent request")
+            }
+            print("Verified SSH parser XPC round trip")
+        case "serve":
+            let stores = SecretStoreList()
+            stores.add(store: store)
+            let socket = SocketController(path: URL.socketPath)
+            let agent = Agent(storeList: stores, certificateStore: certificates, authenticationHandler: AuthenticationHandler(settingsStore: settings))
+            let key = store.secrets.first { $0.authenticationRequirement == .notRequiredAfterFirstUnlock }!
+            let line = OpenSSHPublicKeyWriter().openSSHString(secret: key)
+            try FileHandle.standardOutput.write(contentsOf: Data((URL.socketPath + "\n" + line + "\n").utf8))
+            await SecretAgent.serve(agent, on: socket)
+        case "cleanup":
+            for cert in certificates.certificates {
+                try certificates.delete(certificate: cert)
+            }
+            for key in store.secrets {
+                try await store.delete(secret: key)
+            }
+            precondition(store.secrets.isEmpty)
+            let query: [CFString: Any] = [
+                kSecClass: kSecClassGenericPassword, kSecUseDataProtectionKeychain: false,
+                kSecAttrService: "local.secretive.test.Host.settings",
+                kSecAttrAccount: "MultipleRequestScreenCountThresholdSettingsKey"
+            ]
+            let result = SecItemDelete(query as CFDictionary)
+            precondition(result == errSecSuccess || result == errSecItemNotFound)
+        default:
+            fatalError("Missing smoke test step")
+        }
+    }
+
+    // The production store creates presence-protected keys only while unlocked.
+    // Exercise its P-384 adapter separately with a disposable, nonpersistent
+    // after-first-unlock key that still requires user presence to sign.
+    private static func verifyPresenceWhileLocked(_ message: Data) throws {
+        typealias Key = CryptoKit.SecureEnclave.Backport.P384.Signing.PrivateKey
+        let access = SecAccessControlCreateWithFlags(nil, kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+                                                    [.privateKeyUsage, .userPresence], nil)!
+        let key = try Key(accessControl: access)
+        let context = LAContext()
+        context.interactionNotAllowed = true
+        let restored = try Key(dataRepresentation: key.dataRepresentation, authenticationContext: context)
+        do {
+            _ = try restored.signature(for: message)
+            fatalError("A protected key signed without authentication")
+        } catch let error as SigningError {
+            try verifyNoninteractiveDenial(error)
+        }
+    }
+
+    private static func verifyNoninteractiveDenial(_ error: SigningError) throws {
+        guard let cause = error.error,
+              CFErrorGetDomain(cause) as String == LAError.errorDomain,
+              CFErrorGetCode(cause) == LAError.Code.notInteractive.rawValue else { throw error }
+        print("Verified user presence cannot be skipped")
+    }
+}

@@ -11,9 +11,21 @@ import SwiftUI
 import CertificateKit
 import SettingsKit
 
-@main
-struct SecretAgent: App {
+#if SECRETIVE_LOCAL
+typealias AgentLifecycle = Scene
+#else
+typealias AgentLifecycle = App
+#endif
 
+#if !SECRETIVE_LOCAL
+@main
+#endif
+struct SecretAgent: AgentLifecycle {
+
+    #if SECRETIVE_LOCAL
+    private let storeList = EnvironmentValues._secretStoreList
+    private let certificateStore = EnvironmentValues._certificateStore
+    #else
     @MainActor private let storeList: SecretStoreList = {
         let list = SecretStoreList()
         let cryptoKit = SecureEnclave.Store()
@@ -26,13 +38,14 @@ struct SecretAgent: App {
     @MainActor private let certificateStore: CertificateStore = CertificateStore()
 
     private let updater = Updater(checkOnLaunch: true)
+    #endif
     private let notifier = Notifier()
     private let authenticationHandler = AuthenticationHandler(settingsStore: EnvironmentValues._settingsStore)
     private let publicKeyFileStoreController = PublicKeyFileStoreController(publicKeysURL: URL.publicKeyDirectory, certificatesURL: URL.certificatesDirectory)
 
     @Environment(\.openWindow) var openWindow
 
-    private let logger = Logger(subsystem: "com.maxgoedjen.secretive.secretagent", category: "App")
+    private static let logger = Logger(subsystem: "com.maxgoedjen.secretive.secretagent", category: "App")
     @SceneBuilder var body: some Scene {
         MenuBarExtra {
             if authenticationHandler.reviewNextRequest {
@@ -60,31 +73,16 @@ struct SecretAgent: App {
                         openWindow(value: PendingRequestsViewIdentifier(id: id))
                     }
                     let socketController = SocketController(path: URL.socketPath)
+                    #if SECRETIVE_LOCAL
+                    EnvironmentValues._agentLaunchController.check()
+                    #endif
                     let agent = Agent(
                         storeList: storeList,
                         certificateStore: certificateStore,
                         authenticationHandler: authenticationHandler,
                         witness: notifier
                     )
-                    for await session in socketController.sessions {
-                        Task {
-                            defer { try? session.close() }
-                            do {
-                                let connection = Agent.Connection()
-                                try await session.serve { messages in
-                                    let inputParser = try await XPCAgentInputParser()
-                                    let hosts = try? await XPCHostsfileReader().read()
-                                    for await message in messages {
-                                        let request = try await inputParser.parse(data: message)
-                                        let response = await agent.handle(request: request, provenance: session.provenance, hosts: hosts, connection: connection)
-                                        try session.write(response)
-                                    }
-                                }
-                            } catch {
-                                logger.debug("Agent session ended with error: \(error)")
-                            }
-                        }
-                    }
+                    await Self.serve(agent, on: socketController)
                 }
                 .task {
                     try? publicKeyFileStoreController.generatePublicKeys(for: storeList.allSecrets, clear: true)
@@ -93,8 +91,10 @@ struct SecretAgent: App {
                     }
                 }
                 .task {
+                    #if !SECRETIVE_LOCAL
                     let certsMigrator = CertificateMigrator(homeDirectory: URL.homeDirectory, certificateStore: certificateStore)
                     try? certsMigrator.migrate()
+                    #endif
                     try? publicKeyFileStoreController.generateCertificates(for: certificateStore.certificates, clear: true)
                     for await _ in NotificationCenter.default.notifications(named: .certificateStoreReloaded) {
                         try? publicKeyFileStoreController.generateCertificates(for: certificateStore.certificates, clear: true)
@@ -102,6 +102,7 @@ struct SecretAgent: App {
                 }
                 .task {
                     notifier.prompt()
+                    #if !SECRETIVE_LOCAL
                     _ = withObservationTracking {
                         updater.update
                     } onChange: { [updater, notifier] in
@@ -112,6 +113,7 @@ struct SecretAgent: App {
                             }
                         }
                     }
+                    #endif
                 }
         }
         WindowGroup(for: PendingRequestsViewIdentifier.self) { identifier in
@@ -123,12 +125,36 @@ struct SecretAgent: App {
         .windowResizability(.contentSize)
         .restorationBehavior(.disabled)
     }
+
+    static func serve(_ agent: Agent, on socketController: SocketController) async {
+        defer { withExtendedLifetime(socketController) {} }
+        for await session in socketController.sessions {
+            Task {
+                defer { try? session.close() }
+                do {
+                    let connection = Agent.Connection()
+                    try await session.serve { messages in
+                        let inputParser = try await XPCAgentInputParser()
+                        let hosts = try? await XPCHostsfileReader().read()
+                        for await message in messages {
+                            let request = try await inputParser.parse(data: message)
+                            let response = await agent.handle(request: request, provenance: session.provenance, hosts: hosts, connection: connection)
+                            try session.write(response)
+                        }
+                    }
+                } catch {
+                    Self.logger.debug("Agent session ended with error: \(error)")
+                }
+            }
+        }
+    }
 }
 
 struct PendingRequestsViewIdentifier: Codable, Hashable {
     let id: UUID
 }
 
+#if !SECRETIVE_LOCAL
 extension EnvironmentValues {
 
     @MainActor fileprivate static let _settingsStore = SettingsStore()
@@ -137,3 +163,4 @@ extension EnvironmentValues {
     }
 
 }
+#endif

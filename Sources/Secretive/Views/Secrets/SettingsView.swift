@@ -30,9 +30,11 @@ struct SettingsView: View {
                             Text(.settingsMultipleAuthenticationEnabledLabel)
                         }
                         Group {
+                            #if !SECRETIVE_LOCAL
                             Toggle(isOn: $settingsStore.showDockItemWithPendingRequestsScreen) {
                                 Text(.settingsMultipleAuthenticationShowsDockIconLabel)
                             }
+                            #endif
                             // Value binding here is a hack to get around annoying Stepper behavior where it
                             // won't draw the number of any non-floating point value (ie, ints)
                             Stepper(.settingsMultipleAuthenticationThresholdLabel, value: .init(get: {
