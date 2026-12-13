@@ -44,6 +44,7 @@ done
 
 if [[ "$base" == local.secretive.test ]]; then
     exe="$app/Contents/MacOS/Secretive"
+    "$exe" "$HOME" check-location
     trap '"$exe" cleanup' EXIT
     "$exe" "$1" create
     "$exe" "$1" verify

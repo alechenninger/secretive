@@ -19,13 +19,20 @@ private struct TestSecret: Secret {
         secret: AnySecret? = nil, peerHash: Data? = Data([1]), signerHash: Data = Data([1]),
         appID: Int32 = 10, appStart: UInt64? = 20, appHash: Data = Data([2]),
         target: SigningRequestTarget? = .signature(.init(namespace: "git", hashAlgorithm: "sha512", hash: Data())),
-        mayReuse: Bool = true, supportsTimedApprovals: Bool = true
+        mayReuse: Bool = true, supportsTimedApprovals: Bool = true,
+        shellID: Int32? = nil, shellStart: UInt64? = 30, shellVerified: Bool = true,
+        appName: String? = "Visual Studio Code", appPath: String = "/Applications/Code", parentPID: Int32 = 1
     ) -> SignatureRequest {
         let signer = SigningRequestProvenance.Process(pid: 100, processName: "ssh-keygen", appName: nil, iconURL: nil,
-            path: "/usr/bin/ssh-keygen", validSignature: true, parentPID: appID, codeHash: signerHash)
+            path: "/usr/bin/ssh-keygen", validSignature: true, parentPID: shellID ?? appID, codeHash: signerHash)
         var provenance = SigningRequestProvenance(root: signer, peerCodeHash: peerHash)
-        provenance.chain.append(.init(pid: appID, processName: "Code", appName: "Visual Studio Code", iconURL: nil,
-            path: "/Applications/Code", validSignature: true, parentPID: 1, codeHash: appHash, startTime: appStart))
+        if let shellID {
+            provenance.chain.append(.init(pid: shellID, processName: "bash", appName: nil, iconURL: nil,
+                path: "/opt/homebrew/bin/bash", validSignature: shellVerified, parentPID: appID,
+                codeHash: shellVerified ? Data([3]) : nil, startTime: shellStart))
+        }
+        provenance.chain.append(.init(pid: appID, processName: "Code", appName: appName, iconURL: nil,
+            path: appPath, validSignature: true, parentPID: parentPID, codeHash: appHash, startTime: appStart))
         return .init(secret: secret ?? self.secret, provenance: provenance, target: target, mayReuseApproval: mayReuse, supportsTimedApprovals: supportsTimedApprovals)
     }
 
@@ -209,10 +216,89 @@ private struct TestSecret: Secret {
         #expect(!host.matches(request(target: login(), mayReuse: false)))
 
         let context = AuthenticationContext(secret: secret, requests: [initial])
-        let timed = AuthenticationContext(authenticated: context, scope: scope, until: .now + .seconds(60))
+        let app = try #require(initial.timedScopes.first)
+        let timed = AuthenticationContext(authenticated: context, scope: app, until: .now + .seconds(60))
         #expect(!timed.valid(for: request(secret: AnySecret(TestSecret()))))
-        let expired = AuthenticationContext(authenticated: context, scope: scope, until: .now)
+        let expired = AuthenticationContext(authenticated: context, scope: app, until: .now)
         #expect(!expired.valid(for: initial))
+    }
+
+    @Test func backgroundAppMustBeARealOriginWithAVerifiedChain() throws {
+        let path = "/Users/me/Library/Application Support/Rex Server.app/Contents/MacOS/rex"
+        let service = request(shellID: 11, appName: nil, appPath: path)
+        #expect(service.timedScopes.map(\.pid) == [10, 11])
+        #expect(service.timedApprovalRestriction == nil)
+        #expect(request(shellID: 11, shellVerified: false, appName: nil, appPath: path).timedScopes.isEmpty)
+        #expect(request(appName: nil, appPath: path, parentPID: 12).matchingScope == nil)
+        #expect(request(appName: nil, appPath: "/usr/bin/tool").matchingScope == nil)
+        #expect(request(appStart: nil, appName: nil, appPath: path).matchingScope == nil)
+    }
+
+    @Test func ineligibleRequestsExplainWhy() {
+        #expect(request(peerHash: nil).timedApprovalRestriction == .unverifiedPeer)
+        #expect(request(shellID: 11, shellVerified: false).timedApprovalRestriction == .unverifiedProcess("bash"))
+        #expect(request(appStart: nil).timedApprovalRestriction == .unknownOrigin)
+        #expect(request(target: login(verified: false), mayReuse: false).timedApprovalRestriction == .unverifiedHost)
+        #expect(request(target: login(user: "invalid user")).timedApprovalRestriction == .invalidUsername)
+        #expect(request(target: nil, mayReuse: false).timedApprovalRestriction == .unsupportedTarget)
+        #expect(request(mayReuse: false).timedApprovalRestriction == .unverifiedSession)
+        #expect(request(supportsTimedApprovals: false).timedApprovalRestriction == .unsupportedStore)
+        #expect(request(supportsTimedApprovals: false).timedScopes.isEmpty)
+        #expect(request(shellID: 11, shellStart: nil).timedScopes.map(\.pid) == [10])
+    }
+
+    @Test func narrowedApprovalPinsShellAndPreservesOtherChecks() async throws {
+        let first = request(shellID: 11)
+        let other = request(shellID: 12)
+        let app = try #require(first.timedScopes.first)
+        let shell = try #require(first.timedScopes.last)
+        #expect(app.matches(other))
+        #expect(shell.pid == 11)
+        #expect(!shell.matches(other))
+        #expect(!shell.matches(request(shellID: 11, shellStart: 31)))
+        #expect(!shell.matches(request(shellID: 11, shellStart: nil)))
+        #expect(!shell.matches(request(appStart: 21, shellID: 11)))
+        #expect(!shell.matches(request(peerHash: nil, shellID: 11)))
+        #expect(!shell.matches(request(secret: AnySecret(TestSecret()), shellID: 11)))
+        #expect(!shell.matches(request(target: login(), shellID: 11)))
+        let ssh = try #require(request(target: login(), shellID: 11).timedScopes.last)
+        #expect(!ssh.matches(request(target: login(user: "root"), shellID: 11)))
+        #expect(!ssh.matches(request(target: login(hostKey: Data([9])), shellID: 11)))
+        #expect(!ssh.matches(request(target: login(verified: false), shellID: 11)))
+
+        var evaluations = 0
+        let handler = AuthenticationHandler { context, _ in
+            evaluations += 1
+            #expect(context.laContext?.localizedReason.contains("bash") == true)
+            return true
+        }
+        handler.setPendingRequestHandler { _ in }
+        handler.toggleReview()
+        let one = enqueue(first, in: handler)
+        let two = enqueue(other, in: handler)
+        try await waitForRequest(first, in: handler)
+        try await waitForRequest(other, in: handler)
+        #expect(handler.requestGroups.count == 1)
+        await #expect(throws: CancellationError.self) {
+            try await handler.approveRequests([first, other], duration: .oneHour, scope: shell)
+        }
+        await #expect(throws: CancellationError.self) {
+            try await handler.approveRequests([other], duration: .oneHour, scope: shell)
+        }
+        #expect(evaluations == 0)
+        try await handler.approveRequests([first], duration: .oneHour, scope: shell)
+        let context = try await one.value
+        #expect(handler.activeApprovals.first?.scope == shell)
+        #expect(handler.requestGroups == [[other]])
+        #expect(!context.valid(for: other))
+        let repeated = request(shellID: 11)
+        try #require(context.valid(for: repeated))
+        #expect(try await handler.authenticatedContext(for: repeated).id == context.id)
+        #expect(evaluations == 1)
+        handler.denyRequests([other])
+        await #expect(throws: CancellationError.self) { try await two.value }
+        handler.endApproval(context.id)
+        #expect(!context.valid(for: first))
     }
 
     @Test func keyWithoutAuthenticationRemainsImmediate() async throws {
@@ -395,7 +481,7 @@ private struct TestSecret: Secret {
         let deadline = ContinuousClock.now + .seconds(2)
         while !condition() {
             try #require(ContinuousClock.now < deadline)
-            try await Task.sleep(for: .milliseconds(1))
+            await Task.yield()
         }
     }
 }

@@ -13,7 +13,7 @@ public final class AuthenticationContext: AuthenticationContextProtocol {
 
     private enum Validity: Sendable {
         case requests(Set<UUID>)
-        case matching(MatchingApprovalScope, until: ContinuousClock.Instant)
+        case matching(TimedApprovalScope, until: ContinuousClock.Instant)
     }
 
     private let validity: Validity
@@ -44,7 +44,7 @@ public final class AuthenticationContext: AuthenticationContextProtocol {
         laContext = context
     }
 
-    init(authenticated: AuthenticationContext, scope: MatchingApprovalScope, until: ContinuousClock.Instant) {
+    init(authenticated: AuthenticationContext, scope: TimedApprovalScope, until: ContinuousClock.Instant) {
         secret = authenticated.secret
         laContext = authenticated.laContext
         laContext?.interactionNotAllowed = true
@@ -88,6 +88,7 @@ public final class AuthenticationContext: AuthenticationContextProtocol {
     public struct ActiveApproval: Identifiable, Sendable {
         public var id: UUID { context.id }
         public let request: SignatureRequest
+        public let scope: TimedApprovalScope
         public let expiresAt: Date
 
         public fileprivate(set) var signatureCount = 0
@@ -204,16 +205,30 @@ public final class AuthenticationContext: AuthenticationContextProtocol {
         }
     }
 
-    public func approveRequests(_ requests: [SignatureRequest], duration: ApprovalDuration? = nil) async throws {
+    public func approveRequests(
+        _ requests: [SignatureRequest], duration: ApprovalDuration? = nil, scope selection: TimedApprovalScope? = nil
+    ) async throws {
         guard let reviewID, currentAuthentication == nil, let first = requests.first,
               requests.allSatisfy({ pending[$0.id]?.request == $0 }) else { throw CancellationError() }
-        let scope = first.matchingScope
-        if duration != nil || requests.count > 1 {
-            guard let scope, duration == nil || scope.supportsTimedApprovals,
-                  requests.allSatisfy(scope.matches) else { throw CancellationError() }
+        let scope: TimedApprovalScope?
+        if duration != nil {
+            guard let chosen = selection ?? first.timedScopes.first,
+                  requests.allSatisfy(chosen.matches) else { throw CancellationError() }
+            scope = chosen
+        } else {
+            guard selection == nil else { throw CancellationError() }
+            if requests.count > 1 {
+                guard let matching = first.matchingScope, requests.allSatisfy(matching.matches) else { throw CancellationError() }
+            }
+            scope = nil
         }
 
-        let reason = duration.map { String(localized: "Allow matching requests from this instance of \(first.provenance.origin.displayName) to use “\(first.secret.name)” for \($0.description)") }
+        let reason: String?
+        if let duration, let scope {
+            reason = String(localized: "Allow matching requests from \(scope.description) to use “\(first.secret.name)” for \(duration.description)")
+        } else {
+            reason = nil
+        }
         let context = AuthenticationContext(secret: first.secret, requests: requests, reason: reason)
         currentAuthentication = context
         defer {
@@ -235,7 +250,7 @@ public final class AuthenticationContext: AuthenticationContextProtocol {
             let deadline = ContinuousClock.now + .seconds(seconds)
             let reusable = AuthenticationContext(authenticated: context, scope: scope, until: deadline)
             let id = reusable.id
-            approvals[id] = ActiveApproval(request: first,
+            approvals[id] = ActiveApproval(request: first, scope: scope,
                 expiresAt: Date.now.addingTimeInterval(Double(seconds)), deadline: deadline, context: reusable)
             Task { [weak self] in
                 guard (try? await Task.sleep(until: deadline, clock: .continuous)) != nil else { return }

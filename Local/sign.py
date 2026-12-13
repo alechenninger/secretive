@@ -2,9 +2,39 @@
 import os
 from pathlib import Path
 import select
+import shutil
 import subprocess
 import sys
 import tempfile
+
+
+def check_caller(tmp):
+    # A copy outside the sandbox exercises the same access restrictions as
+    # a Homebrew shell, even on machines without Homebrew installed.
+    shell = Path(tmp, "bash")
+    shutil.copy("/bin/bash", shell)
+    subprocess.run(["/usr/bin/codesign", "--force", "-s", "-", shell], check=True)
+    with subprocess.Popen([sys.argv[1], str(shell.resolve()), "check-caller"], stdout=subprocess.PIPE) as agent:
+        try:
+            if not select.select([agent.stdout], [], [], 20)[0]:
+                raise TimeoutError("Test listener did not start")
+            socket = agent.stdout.readline().decode().strip()
+            if not socket.endswith("/local.secretive.test.Host/Data/socket.ssh"):
+                raise ValueError("Expected a disposable socket")
+            # Keep the shell alive while the listener traces ssh-add.
+            client = subprocess.run([shell, "-c", "/usr/bin/ssh-add -l; exit $?"], env=dict(os.environ, SSH_AUTH_SOCK=socket),
+                                    capture_output=True, timeout=20)
+            if client.returncode < 0:
+                raise RuntimeError(f"Test shell terminated by signal {-client.returncode}")
+            if agent.wait(timeout=20):
+                raise RuntimeError("Sandboxed caller verification failed\n" + agent.stdout.read().decode())
+            print(agent.stdout.read().decode().strip())
+        finally:
+            agent.terminate()
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    check_caller(tmp)
 
 with tempfile.TemporaryDirectory() as tmp, subprocess.Popen(
     [sys.argv[1], "serve"], stdout=subprocess.PIPE

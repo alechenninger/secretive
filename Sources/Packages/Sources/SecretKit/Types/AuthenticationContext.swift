@@ -18,6 +18,7 @@ public struct SignatureRequest: Identifiable, Hashable, Sendable, Comparable {
     public let provenance: SigningRequestProvenance
     public let target: SigningRequestTarget?
     public let matchingScope: MatchingApprovalScope?
+    public let timedApprovalRestriction: ApprovalRestriction?
 
     public init(secret: AnySecret, provenance: SigningRequestProvenance, target: SigningRequestTarget?, mayReuseApproval: Bool = false, supportsTimedApprovals: Bool = false) {
         self.id = UUID()
@@ -25,15 +26,36 @@ public struct SignatureRequest: Identifiable, Hashable, Sendable, Comparable {
         self.secret = secret
         self.provenance = provenance
         self.target = target
-        self.matchingScope = mayReuseApproval ? MatchingApprovalScope(
-            secret: secret, provenance: provenance, target: target, supportsTimedApprovals: supportsTimedApprovals
-        ) : nil
+        do {
+            matchingScope = try MatchingApprovalScope(
+                secret: secret, provenance: provenance, target: target,
+                mayReuseApproval: mayReuseApproval, supportsTimedApprovals: supportsTimedApprovals
+            )
+            timedApprovalRestriction = supportsTimedApprovals ? nil : .unsupportedStore
+        } catch {
+            matchingScope = nil
+            timedApprovalRestriction = error
+        }
     }
 
     public static func < (lhs: SignatureRequest, rhs: SignatureRequest) -> Bool {
         lhs.date < rhs.date
     }
 
+}
+
+/// The first failed check explains why the review must stay one-time.
+public enum ApprovalRestriction: Error, Hashable, Sendable {
+    case authenticationNotRequired
+    case unsupportedStore
+    case unverifiedHost
+    case invalidUsername
+    case unsupportedTarget
+    case unverifiedSession
+    case unverifiedPeer
+    case unverifiedProcess(String)
+    case brokenChain
+    case unknownOrigin
 }
 
 /// Immutable identity shared by the review UI, one-time batches and timed approvals.
@@ -67,22 +89,36 @@ public struct MatchingApprovalScope: Hashable, Sendable {
 
     public let supportsTimedApprovals: Bool
 
-    fileprivate init?(secret: AnySecret, provenance: SigningRequestProvenance, target: SigningRequestTarget?, supportsTimedApprovals: Bool) {
-        let processes = provenance.chain
-        let chain = processes.compactMap(Executable.init)
-        guard secret.authenticationRequirement.required,
-              let origin = processes.last, origin.appName != nil, let startTime = origin.startTime,
-              let peer = chain.first, chain.count == processes.count,
-              peer.codeHash == provenance.peerCodeHash,
-              zip(processes, processes.dropFirst()).allSatisfy({ $0.0.parentPID == $0.1.pid }) else { return nil }
-
+    fileprivate init(
+        secret: AnySecret, provenance: SigningRequestProvenance, target: SigningRequestTarget?,
+        mayReuseApproval: Bool, supportsTimedApprovals: Bool
+    ) throws(ApprovalRestriction) {
+        guard secret.authenticationRequirement.required else { throw .authenticationNotRequired }
         switch target {
-        case .connection(let target) where target.hostKeyVerified && !target.hostKey.isEmpty && Self.visibleASCII(target.username):
+        case .connection(let target):
+            guard target.hostKeyVerified, !target.hostKey.isEmpty else { throw .unverifiedHost }
+            guard Self.visibleASCII(target.username) else { throw .invalidUsername }
             kind = .sshLogin(username: Data(target.username.utf8), hostKey: target.hostKey)
         case .signature(let target) where target.namespace.utf8.elementsEqual("git".utf8):
             kind = .gitSignature
         default:
-            return nil
+            throw .unsupportedTarget
+        }
+        guard mayReuseApproval else { throw .unverifiedSession }
+
+        let processes = provenance.chain
+        var chain: [Executable] = []
+        for process in processes {
+            guard let executable = Executable(process) else { throw .unverifiedProcess(process.displayName) }
+            chain.append(executable)
+        }
+        guard let peer = chain.first, peer.codeHash == provenance.peerCodeHash else { throw .unverifiedPeer }
+        guard zip(processes, processes.dropFirst()).allSatisfy({ $0.0.parentPID == $0.1.pid }) else {
+            throw .brokenChain
+        }
+        guard let origin = processes.last, origin.pid > 1, let startTime = origin.startTime,
+              origin.appName != nil || Self.isBackgroundApp(origin) else {
+            throw .unknownOrigin
         }
 
         self.secret = secret
@@ -93,6 +129,15 @@ public struct MatchingApprovalScope: Hashable, Sendable {
 
     public func matches(_ request: SignatureRequest) -> Bool {
         self == request.matchingScope
+    }
+
+    /// launchd can run a bundled app without registering it with AppKit.
+    /// The signed chain and this process's PID and start time are still required.
+    private static func isBackgroundApp(_ process: SigningRequestProvenance.Process) -> Bool {
+        let components = process.path.split(separator: "/").suffix(4)
+        return process.parentPID == 1 && components.count == 4 &&
+            components.first?.hasSuffix(".app") == true &&
+            components.dropFirst().prefix(2).elementsEqual(["Contents", "MacOS"])
     }
 
     private static func visibleASCII(_ value: String) -> Bool {

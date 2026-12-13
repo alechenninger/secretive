@@ -62,7 +62,7 @@ struct SecretAgent: AgentLifecycle {
                     Text("\(approval.signatureCount) signatures · Ends at \(approval.expiresAt.formatted(date: .omitted, time: .shortened))")
                     Button("End Now") { authenticationHandler.endApproval(approval.id) }
                 } header: {
-                    Text("\(approval.request.secret.name) · \(approval.request.provenance.origin.displayName) (PID \(String(approval.request.provenance.origin.pid)))")
+                    Text("\(approval.request.secret.name) · \(approval.scope.description)")
                 }
             }
         } label: {

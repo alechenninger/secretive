@@ -14,7 +14,15 @@ import SecretAgentKit
 enum SmokeTest {
     @MainActor static func main() async throws {
         precondition(Bundle.main.bundleIdentifier == "local.secretive.test.Host")
+        if CommandLine.arguments.last == "check-location" {
+            verifyApplicationDirectories()
+            return
+        }
         precondition(URL.socketPath == URL.homeDirectory.appending(component: "socket.ssh").path())
+        if CommandLine.arguments.last == "check-caller" {
+            try await verifyCaller(shellPath: CommandLine.arguments[1])
+            return
+        }
         let store = SecureEnclaveSecretKit.SecureEnclave.Store()
         let settings = SettingsStore()
         let certificates = CertificateStore()
@@ -97,6 +105,43 @@ enum SmokeTest {
         default:
             fatalError("Missing smoke test step")
         }
+    }
+
+    @MainActor private static func verifyCaller(shellPath: String) async throws {
+        let socket = SocketController(path: URL.socketPath)
+        defer { withExtendedLifetime(socket) {} }
+        try FileHandle.standardOutput.write(contentsOf: Data((URL.socketPath + "\n").utf8))
+        for await session in socket.sessions {
+            defer { try? session.close() }
+            let trace = session.provenance
+            guard let peer = trace.chain.first, let hash = trace.peerCodeHash, peer.codeHash == hash,
+                  peer.path == "/usr/bin/ssh-add", let shell = trace.chain.dropFirst().first,
+                  shell.path == shellPath, shell.validSignature, shell.codeHash != nil,
+                  shell.startTime != nil, peer.parentPID == shell.pid else {
+                for process in trace.chain.prefix(2) {
+                    print(process.path, "verified:", process.validSignature)
+                }
+                exit(1)
+            }
+            print("Verified socket peer and sandboxed shell signature")
+            return
+        }
+        exit(1)
+    }
+
+    private static func verifyApplicationDirectories() {
+        // The shell supplies the account home independently of the sandbox.
+        let home = URL(filePath: CommandLine.arguments[1], directoryHint: .isDirectory)
+        func accepts(_ url: URL) -> Bool {
+            ApplicationDirectoryController(bundleURL: url).isInApplicationsDirectory
+        }
+        precondition(accepts(home.appending(path: "Applications/Secretive Local.app")))
+        precondition(accepts(URL(filePath: "/Applications/Secretive.app")))
+        precondition(accepts(home.appending(path: "Library/Developer/Xcode/DerivedData/Secretive.app")))
+        precondition(!accepts(home.appending(path: "Downloads/Secretive Local.app")))
+        precondition(!accepts(URL(filePath: "/Applications-old/Secretive.app")))
+        precondition(!accepts(home.appending(path: "Applications Backup/Secretive Local.app")))
+        print("Verified sandboxed Applications directory detection")
     }
 
     // The production store creates presence-protected keys only while unlocked.

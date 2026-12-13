@@ -36,6 +36,12 @@ struct PendingRequestsView: View {
                                 ApprovalButtons(requests: requests, authenticationHandler: authenticationHandler)
                             }
                         } items: {
+                            if let restriction = first.timedApprovalRestriction {
+                                Label("Timed approval unavailable. \(restriction.explanation)", systemImage: "info.circle")
+                                    .font(.callout)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
                             if requests.count > 1 {
                                 ForEach(requests) { request in
                                     HStack {
@@ -51,7 +57,7 @@ struct PendingRequestsView: View {
             }
             .safeAreaPadding(20)
         }
-        .frame(minWidth: 600, minHeight: 120)
+        .frame(minWidth: 660, minHeight: 230)
         .onChange(of: authenticationHandler.reviewID, initial: true) { _, current in
             if current != reviewID { dismiss() }
         }
@@ -81,7 +87,6 @@ private struct ApprovalButtons: View {
     let requests: [SignatureRequest]
     let authenticationHandler: AuthenticationHandler
     @State private var choosingScope = false
-    @State private var duration = ApprovalDuration.fiveMinutes
 
     var body: some View {
         HStack {
@@ -91,24 +96,35 @@ private struct ApprovalButtons: View {
             Button(requests.count > 1 ? "Allow Batch Once" : "Allow Once") {
                 Task { try? await authenticationHandler.approveRequests(requests) }
             }
-            if let first = requests.first, first.matchingScope?.supportsTimedApprovals == true {
-                Button("Allow Matching…") { choosingScope = true }
-                    .popover(isPresented: $choosingScope, arrowEdge: .bottom) {
-                        scopePicker(first)
+            Button("Allow Matching…") { choosingScope = true }
+                .disabled(requests.first?.timedApprovalRestriction != nil)
+                .popover(isPresented: $choosingScope, arrowEdge: .bottom) {
+                    if let first = requests.first, let app = first.timedScopes.first {
+                        ScopePicker(requests: requests, authenticationHandler: authenticationHandler,
+                                    isPresented: $choosingScope, scope: app)
                     }
-            }
+                }
         }
+        .fixedSize()
         .disabled(authenticationHandler.isAuthenticating)
     }
+}
 
-    private func scopePicker(_ request: SignatureRequest) -> some View {
+private struct ScopePicker: View {
+
+    let requests: [SignatureRequest]
+    let authenticationHandler: AuthenticationHandler
+    @Binding var isPresented: Bool
+    @State var scope: TimedApprovalScope
+    @State private var duration = ApprovalDuration.fiveMinutes
+
+    var body: some View {
+        let request = requests[0]
         VStack(alignment: .leading, spacing: 12) {
             Text(request.secret.name).font(.headline)
-            Text("Only this app instance (PID \(String(request.provenance.origin.pid))) and signed process chain")
-            Text(request.provenance.chain.reversed().map(\.displayName).joined(separator: " → "))
             RequestTargetLabel(request: request)
             if case .signature = request.target {
-                Text("Includes Git signing across all repositories and terminal tabs with this same process chain.")
+                Text("Includes Git signing across repositories within the selected scope.")
             } else if case .connection(let login) = request.target {
                 if login.host != nil {
                     Text(login.destinationFingerprint)
@@ -117,6 +133,26 @@ private struct ApprovalButtons: View {
                 }
                 Text("Includes this username on every host alias that shares this server key.")
             }
+            Divider()
+            Text(request.provenance.chain.reversed().map(\.displayName).joined(separator: " → "))
+                .font(.callout)
+                .foregroundStyle(.secondary)
+            Picker("Scope", selection: $scope) {
+                ForEach(request.timedScopes, id: \.self) { option in
+                    Text(option.description).tag(option)
+                        .disabled(!requests.allSatisfy(option.matches))
+                }
+            }
+            if scope.isOrigin {
+                Text("Allow the same signed process chain anywhere in this running app, including other tabs.")
+            } else {
+                Text("Require this specific process in the same signed chain and running app.")
+            }
+            if requests.count > 1 {
+                Text("Choose a request individually to limit approval to a process that isn’t shared by the batch.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
             Picker("Duration", selection: $duration) {
                 ForEach(ApprovalDuration.allCases, id: \.self) { option in
                     Text(option.description).tag(option)
@@ -124,16 +160,21 @@ private struct ApprovalButtons: View {
             }
             HStack {
                 Spacer()
-                Button("Cancel") { choosingScope = false }
+                Button("Cancel") { isPresented = false }
                 Button("Authenticate") {
-                    choosingScope = false
-                    Task { try? await authenticationHandler.approveRequests(requests, duration: duration) }
+                    let selectedScope = scope
+                    let selectedDuration = duration
+                    isPresented = false
+                    Task {
+                        try? await authenticationHandler.approveRequests(requests, duration: selectedDuration, scope: selectedScope)
+                    }
                 }
+                .disabled(!requests.allSatisfy(scope.matches))
                 .keyboardShortcut(.defaultAction)
             }
         }
         .padding()
-        .frame(width: 340)
+        .frame(width: 390)
     }
 }
 

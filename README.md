@@ -23,9 +23,11 @@ If your Mac has a Secure Enclave, it also has support for strong access controls
 
 ### Approving repeated requests
 
-For a single request, authenticate as usual. Before a series of SSH connections or a Git rebase, choose **Review Next Request…** from the menu bar lock. Run your command, then choose **Allow Matching…**, check the details, select a duration, and authenticate. You can also choose **Review Pending Requests…** while a request is waiting.
+For a single request, authenticate as usual. Before a series of SSH connections or a Git rebase, choose **Review Next Request…** from the menu bar lock. Run your command, then choose **Allow Matching…** in the review window. Select **Scope** and **Duration** before choosing **Authenticate**. You can also choose **Review Pending Requests…** while a request is waiting.
 
-An approval covers one key, one running app instance, and the same chain of signed executables. SSH logins must also match the username and verified server key, including aliases that share that key. Git signing covers the `git` namespace across repositories, including other terminal tabs with the same caller chain. If Secretive can't verify the required details, you can still approve a request once.
+The default scope covers one key, one running app instance, and the same chain of signed executables. It can include multiple terminal tabs. Choose a shell such as `bash` or `zsh` to limit approval to that shell session, or choose a running `git` process to restrict it to one operation. If a batch spans several shells, select an individual request to choose its shell.
+
+SSH logins must also match the username and verified server key, including aliases that share that key. Git signing covers the `git` namespace across repositories within the selected scope. If **Allow Matching…** is disabled, the review window explains why. You can still review and approve one request at a time.
 
 Timed approvals are available for Secure Enclave keys. Smart cards can still approve individual requests or a matching batch once, so the card can ask for its PIN.
 

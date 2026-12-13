@@ -12,7 +12,7 @@ Local/build.sh --install
 open "$HOME/Applications/Secretive Local.app"
 ```
 
-The test builds a separate sandboxed app with disposable Keychain records. It checks P-384 signing after relaunch, refusal of silent signing on a user-presence key, settings, certificates, the XPC parser, and OpenSSH signing in the Git namespace. It does not prompt for a fingerprint. `--test-locked` checks the user-presence restriction directly on a disposable P-384 token because the production store needs an unlocked Mac to create a protected key. Run `Local/build.sh` without arguments to build without installing.
+The test builds a separate sandboxed app with disposable Keychain records. It checks the install location from inside the sandbox, P-384 signing after relaunch, refusal of silent signing on a user-presence key, settings, certificates, the XPC parser, and OpenSSH signing in the Git namespace. It also verifies an SSH client and a signed shell outside the sandbox. It does not prompt for a fingerprint. `--test-locked` checks the user-presence restriction directly on a disposable P-384 token because the production store needs an unlocked Mac to create a protected key. Run `Local/build.sh` without arguments to build without installing.
 
 Keep the app in `~/Applications/Secretive Local.app`. The sandboxed parsers have a read-only exception for the host executable at the build and install paths so they can check its signature. Moving or renaming the app can break those connections.
 
@@ -37,7 +37,7 @@ The menu bar lock and SSH agent run inside the app. Closing the window keeps the
      -c user.signingkey="$pub" commit-tree -S 'HEAD^{tree}' -m 'Local signing test'
    ```
 
-4. Try **Review Next Request…** and **Allow Matching…** with repeated requests, then **End Now**. Verify that the next signature requests approval again. Test after signing out or restarting before relying on automatic launch.
+4. Choose **Review Next Request…** from the menu bar lock and repeat a command. In **Allow Matching…**, choose your shell under **Scope**, select a duration, and authenticate. Repeat the command in that shell and then in another tab. Only the original shell should reuse the approval. If **Allow Matching…** is disabled, check the reason in the review window. Choose **End Now** and verify that the next signature requests approval again. Test after signing out or restarting before relying on automatic launch.
 5. Update any SSH `IdentityAgent` directives, shell `SSH_AUTH_SOCK` exports, Git signing wrappers and `user.signingkey`. Keep your old settings for rollback. To retire the Homebrew installation, disable its agent in the original app, quit it and run `brew uninstall --cask secretive`. Avoid `--zap` if you want to retain the old containers.
 
 ## Storage and updates

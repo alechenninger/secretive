@@ -16,8 +16,10 @@ extension SigningRequestTracer {
         let firstInfo = process(from: fileHandle.pidOfConnectedProcess)
         let peerCodeHash = fileHandle.peerAuditToken.flatMap { codeHash(attributes: [kSecGuestAttributeAudit: $0]) }
         var provenance = SigningRequestProvenance(root: firstInfo, peerCodeHash: peerCodeHash)
-        while NSRunningApplication(processIdentifier: provenance.origin.pid) == nil,
-              let parent = provenance.origin.parentPID,
+        // Background app services may have no NSRunningApplication. Keep the
+        // service as the origin instead of following it up to launchd.
+        while provenance.origin.appName == nil,
+              let parent = provenance.origin.parentPID, parent > 1,
               !provenance.chain.contains(where: { $0.pid == parent }) {
             provenance.chain.append(process(from: parent))
         }
@@ -64,7 +66,15 @@ extension SigningRequestTracer {
         var staticCode: SecStaticCode?
         var info: CFDictionary?
         let flags: SecCSFlags = [.considerExpiration, .enforceRevocationChecks]
-        guard unsafe SecCodeCopyGuestWithAttributes(nil, attributes as CFDictionary, [], &code) == errSecSuccess,
+        var status = unsafe SecCodeCopyGuestWithAttributes(nil, attributes as CFDictionary, [], &code)
+        if status == errSecErrnoBase + EPERM || status == errSecErrnoBase + EACCES {
+            // App Sandbox may deny reading the executable on disk. Ask for
+            // the running code using the same PID or socket audit token.
+            var dynamic = attributes
+            dynamic[kSecGuestAttributeDynamicCode] = true
+            status = unsafe SecCodeCopyGuestWithAttributes(nil, dynamic as CFDictionary, [], &code)
+        }
+        guard status == errSecSuccess,
               let code, SecCodeCheckValidity(code, flags, nil) == errSecSuccess,
               unsafe SecCodeCopyStaticCode(code, [], &staticCode) == errSecSuccess, let staticCode,
               unsafe SecCodeCopySigningInformation(staticCode, [], &info) == errSecSuccess else { return nil }
