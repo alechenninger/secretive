@@ -1,6 +1,7 @@
 import Foundation
 import LocalAuthentication
 import SecretKit
+import Security
 @testable import SecretAgentKit
 import Testing
 
@@ -16,29 +17,28 @@ private struct TestSecret: Secret {
     private let secret = AnySecret(TestSecret())
 
     private func request(
-        secret: AnySecret? = nil, peerHash: Data? = Data([1]), signerHash: Data = Data([1]),
+        secret: AnySecret? = nil, peerVerification: CodeVerification? = .success(Data([1])), signerHash: Data = Data([1]),
         appID: Int32 = 10, appStart: UInt64? = 20, appHash: Data = Data([2]),
         target: SigningRequestTarget? = .signature(.init(namespace: "git", hashAlgorithm: "sha512", hash: Data())),
         mayReuse: Bool = true, supportsTimedApprovals: Bool = true,
-        shellID: Int32? = nil, shellStart: UInt64? = 30, shellVerified: Bool = true,
+        shellID: Int32? = nil, shellStart: UInt64? = 30, shellVerification: CodeVerification = .success(Data([3])),
         helperID: Int32? = nil, helperStart: UInt64? = 40, signerStart: UInt64? = nil,
         appName: String? = "Visual Studio Code", appPath: String = "/Applications/Code", parentPID: Int32 = 1
     ) -> SignatureRequest {
         let signer = SigningRequestProvenance.Process(pid: 100, processName: "ssh-keygen", appName: nil, iconURL: nil,
-            path: "/usr/bin/ssh-keygen", validSignature: true, parentPID: shellID ?? helperID ?? appID,
-            codeHash: signerHash, startTime: signerStart)
-        var provenance = SigningRequestProvenance(root: signer, peerCodeHash: peerHash)
+            path: "/usr/bin/ssh-keygen", verification: .success(signerHash), parentPID: shellID ?? helperID ?? appID,
+            startTime: signerStart)
+        var provenance = SigningRequestProvenance(root: signer, peerVerification: peerVerification)
         if let shellID {
             provenance.chain.append(.init(pid: shellID, processName: "bash", appName: nil, iconURL: nil,
-                path: "/opt/homebrew/bin/bash", validSignature: shellVerified, parentPID: helperID ?? appID,
-                codeHash: shellVerified ? Data([3]) : nil, startTime: shellStart))
+                path: "/opt/homebrew/bin/bash", verification: shellVerification, parentPID: helperID ?? appID, startTime: shellStart))
         }
         if let helperID {
             provenance.chain.append(.init(pid: helperID, processName: "Helper", appName: nil, iconURL: nil,
-                path: "/Applications/Helper", validSignature: true, parentPID: appID, codeHash: Data([4]), startTime: helperStart))
+                path: "/Applications/Helper", verification: .success(Data([4])), parentPID: appID, startTime: helperStart))
         }
         provenance.chain.append(.init(pid: appID, processName: "Code", appName: appName, iconURL: nil,
-            path: appPath, validSignature: true, parentPID: parentPID, codeHash: appHash, startTime: appStart))
+            path: appPath, verification: .success(appHash), parentPID: parentPID, startTime: appStart))
         return .init(secret: secret ?? self.secret, provenance: provenance, target: target, mayReuseApproval: mayReuse, supportsTimedApprovals: supportsTimedApprovals)
     }
 
@@ -400,7 +400,7 @@ private struct TestSecret: Secret {
         #expect(request(target: .signature(.init(namespace: "file", hashAlgorithm: "sha512", hash: Data()))).matchingScope == nil)
         #expect(!scope.matches(request(appID: 11)))
         #expect(!scope.matches(request(appHash: Data([6]))))
-        #expect(!scope.matches(request(peerHash: nil)))
+        #expect(!scope.matches(request(peerVerification: nil)))
         #expect(!scope.matches(request(signerHash: Data([8]))))
         #expect(!scope.matches(request(mayReuse: false)))
         #expect(!scope.matches(request(supportsTimedApprovals: false)))
@@ -430,15 +430,65 @@ private struct TestSecret: Secret {
         let service = request(shellID: 11, appName: nil, appPath: path)
         #expect(service.timedScopes.compactMap(\.pid) == [10, 11])
         #expect(service.timedApprovalRestriction == nil)
-        #expect(request(shellID: 11, shellVerified: false, appName: nil, appPath: path).timedScopes.isEmpty)
+        #expect(request(shellID: 11, shellVerification: .failure(.unsigned), appName: nil, appPath: path).timedScopes.isEmpty)
         #expect(request(appName: nil, appPath: path, parentPID: 12).matchingScope == nil)
         #expect(request(appName: nil, appPath: "/usr/bin/tool").matchingScope == nil)
         #expect(request(appStart: nil, appName: nil, appPath: path).matchingScope == nil)
     }
 
+    @Test func displayNamePrefersTheAppThenTheExecutableThenTheKernelName() {
+        func displayName(_ path: String, appName: String? = nil) -> String {
+            SigningRequestProvenance.Process(pid: 11, processName: "Code Helper (Plu", appName: appName,
+                iconURL: nil, path: path, verification: .failure(.permissionDenied), parentPID: 10).displayName
+        }
+        let path = "/Applications/Code.app/Contents/Frameworks/Code Helper (Plugin)"
+        #expect(displayName(path, appName: "App Name") == "App Name")
+        #expect(displayName(path) == "Code Helper (Plugin)")
+        #expect(displayName(path, appName: "") == "Code Helper (Plugin)")
+        #expect(displayName("") == "Code Helper (Plu")
+    }
+
+    @Test func failedChecksKeepTheirReasonAndNeverMatchAnApproval() throws {
+        let failures: [(OSStatus, CodeVerificationFailure)] = [
+            (errSecErrnoBase + EPERM, .permissionDenied),
+            (errSecErrnoBase + EACCES, .permissionDenied),
+            (errSecCSUnsigned, .unsigned),
+            (errSecCSSignatureInvalid, .invalidSignature),
+            (errSecCSSignatureFailed, .invalidSignature),
+            (errSecCSSignatureNotVerifiable, .unreadable),
+            (errSecCSStaticCodeChanged, .executableChanged),
+            (errSecCSStaticCodeNotFound, .fileUnavailable),
+            (errSecCSNoSuchCode, .processUnavailable),
+            (errSecCSInternalError, .system(errSecCSInternalError))
+        ]
+        let approved = try #require(request(shellID: 11).timedScopes.last)
+        var messages: Set<String> = []
+        for (status, reason) in failures {
+            let failed = request(shellID: 11, shellVerification: .failure(.init(status: status)))
+            let restriction = try #require(failed.timedApprovalRestriction)
+            #expect(restriction == .unverifiedProcess("bash", reason))
+            #expect(restriction.explanation.contains("bash"))
+            messages.insert(restriction.explanation)
+            #expect(!failed.provenance.intact)
+            #expect(failed.matchingScope == nil)
+            #expect(failed.timedScopes.isEmpty)
+            #expect(!approved.matches(failed))
+        }
+        #expect(messages.count == Set(failures.map { $0.1 }).count)
+    }
+
+    @Test func peerVerificationFailureIsIndependentOfTheProcessList() {
+        let denied = request(peerVerification: .failure(.permissionDenied))
+        #expect(denied.provenance.intact)
+        #expect(denied.timedApprovalRestriction == .unverifiedPeer(.permissionDenied))
+        #expect(denied.matchingScope == nil)
+        #expect(request(peerVerification: nil).timedApprovalRestriction == .unverifiedPeer(nil))
+        #expect(request(signerHash: Data([8])).timedApprovalRestriction == .unverifiedPeer(nil))
+    }
+
     @Test func ineligibleRequestsExplainWhy() {
-        #expect(request(peerHash: nil).timedApprovalRestriction == .unverifiedPeer)
-        #expect(request(shellID: 11, shellVerified: false).timedApprovalRestriction == .unverifiedProcess("bash"))
+        #expect(request(shellID: 11, shellVerification: .success(Data())).timedApprovalRestriction == .unverifiedProcess("bash", .missingCodeHash))
+        #expect(request(appPath: "").timedApprovalRestriction == .unverifiedProcess("Visual Studio Code", .pathUnavailable))
         #expect(request(appStart: nil).timedApprovalRestriction == .unknownOrigin)
         #expect(request(target: login(verified: false), mayReuse: false).timedApprovalRestriction == .unverifiedHost)
         #expect(request(target: login(user: "invalid user")).timedApprovalRestriction == .invalidUsername)
@@ -463,7 +513,7 @@ private struct TestSecret: Secret {
         #expect(choice.scope.matches(request(shellID: 12, helperID: 20, signerStart: 51)))
         #expect(!choice.scope.matches(request(shellID: 12, helperID: 20, helperStart: 41)))
         #expect(!choice.scope.matches(request(appStart: 21, shellID: 12, helperID: 20)))
-        #expect(!choice.scope.matches(request(shellID: 12, shellVerified: false, helperID: 20)))
+        #expect(!choice.scope.matches(request(shellID: 12, shellVerification: .failure(.unsigned), helperID: 20)))
         defaults.remember(scope: choice.scope, duration: .oneHour, for: first)
         let fresh = request(appID: 21, shellID: 22, helperID: 23)
         let restored = try #require(defaults.selection(for: fresh))
@@ -499,7 +549,7 @@ private struct TestSecret: Secret {
         #expect(!shell.matches(request(shellID: 11, shellStart: 31)))
         #expect(!shell.matches(request(shellID: 11, shellStart: nil)))
         #expect(!shell.matches(request(appStart: 21, shellID: 11)))
-        #expect(!shell.matches(request(peerHash: nil, shellID: 11)))
+        #expect(!shell.matches(request(peerVerification: nil, shellID: 11)))
         #expect(!shell.matches(request(secret: AnySecret(TestSecret()), shellID: 11)))
         #expect(!shell.matches(request(target: login(), shellID: 11)))
         let ssh = try #require(request(target: login(), shellID: 11).timedScopes.first { $0.pid == 11 })
@@ -556,9 +606,9 @@ private struct TestSecret: Secret {
         #expect(!chain.matches(request(appStart: nil, shellID: 11)))
         #expect(!chain.matches(request(shellID: 11, appPath: "/another/Code")))
         #expect(!chain.matches(request(appHash: Data([9]), shellID: 11)))
-        #expect(!chain.matches(request(peerHash: Data([6]), signerHash: Data([6]), shellID: 11)))
-        #expect(!chain.matches(request(peerHash: nil, shellID: 11)))
-        #expect(!chain.matches(request(shellID: 11, shellVerified: false)))
+        #expect(!chain.matches(request(peerVerification: .success(Data([6])), signerHash: Data([6]), shellID: 11)))
+        #expect(!chain.matches(request(peerVerification: nil, shellID: 11)))
+        #expect(!chain.matches(request(shellID: 11, shellVerification: .failure(.unsigned))))
         #expect(!chain.matches(request()))
         #expect(!chain.matches(request(secret: AnySecret(TestSecret()), shellID: 11)))
         #expect(!chain.matches(request(target: login(), shellID: 11)))
@@ -714,7 +764,7 @@ private struct TestSecret: Secret {
         #expect(handler.suggestedApproval(for: request(target: login(user: "other"), shellID: 11))?.duration == .fiveMinutes)
         #expect(handler.suggestedApproval(for: request(appHash: Data([7]), shellID: 11))?.scope.pid == 10)
         #expect(handler.suggestedApproval(for: request(secret: AnySecret(TestSecret()), shellID: 11))?.scope.pid == 10)
-        #expect(handler.suggestedApproval(for: request(peerHash: nil)) == nil)
+        #expect(handler.suggestedApproval(for: request(peerVerification: nil)) == nil)
         #expect(handler.activeApprovals.isEmpty)
         let again = enqueue(newShell, in: handler)
         try await waitForRequest(newShell, in: handler)

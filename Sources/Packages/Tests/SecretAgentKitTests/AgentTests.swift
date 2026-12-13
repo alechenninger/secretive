@@ -185,8 +185,8 @@ import CertificateKit
         let list = await storeList(with: [protected])
         let store = try #require(list.stores.first?.base as? Stub.Store)
         let caller = SigningRequestProvenance.Process(pid: 10, processName: "Code", appName: "Code", iconURL: nil,
-            path: "/Applications/Code", validSignature: true, parentPID: 1, codeHash: Data([1]), startTime: 20)
-        let provenance = SigningRequestProvenance(root: caller, peerCodeHash: caller.codeHash)
+            path: "/Applications/Code", verification: .success(Data([1])), parentPID: 1, startTime: 20)
+        let provenance = SigningRequestProvenance(root: caller, peerVerification: caller.verification)
         var prompts = 0
         let handler = AuthenticationHandler(reviewThreshold: { 2 }) { _, _ in
             prompts += 1

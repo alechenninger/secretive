@@ -14,8 +14,8 @@ extension SigningRequestTracer {
     /// - Returns: A ``SecretKit.SigningRequestProvenance`` describing the origin of the request.
     func provenance(from fileHandle: FileHandle) -> SigningRequestProvenance {
         let firstInfo = process(from: fileHandle.pidOfConnectedProcess)
-        let peerCodeHash = fileHandle.peerAuditToken.flatMap { codeHash(attributes: [kSecGuestAttributeAudit: $0]) }
-        var provenance = SigningRequestProvenance(root: firstInfo, peerCodeHash: peerCodeHash)
+        let peer = fileHandle.peerAuditToken.map { verify(attributes: [kSecGuestAttributeAudit: $0]) }
+        var provenance = SigningRequestProvenance(root: firstInfo, peerVerification: peer)
         // Background app services may have no NSRunningApplication. Keep the
         // service as the origin instead of following it up to launchd.
         while provenance.origin.appName == nil,
@@ -51,7 +51,8 @@ extension SigningRequestTracer {
     /// - Returns: A ``SecretKit.SigningRequestProvenance.Process`` describing the process.
     func process(from pid: Int32) -> SigningRequestProvenance.Process {
         guard var pidAndNameInfo = unsafe self.pidAndNameInfo(from: pid) else {
-            return .init(pid: pid, processName: String(localized: "Unknown process"), appName: nil, iconURL: nil, path: "", validSignature: false, parentPID: nil)
+            return .init(pid: pid, processName: String(localized: "Unknown process"), appName: nil, iconURL: nil,
+                         path: "", verification: .failure(.processUnavailable), parentPID: nil)
         }
         let ppid = unsafe pidAndNameInfo.kp_eproc.e_ppid != 0 ? pidAndNameInfo.kp_eproc.e_ppid : nil
         let procName = unsafe withUnsafeMutablePointer(to: &pidAndNameInfo.kp_proc.p_comm.0) { pointer in
@@ -62,8 +63,9 @@ extension SigningRequestTracer {
         let pathLength = unsafe proc_pidpath(pid, &pathBuffer, UInt32(pathBuffer.count))
         let path = pathLength > 0 ? String(decoding: pathBuffer.prefix(while: { $0 != 0 }), as: UTF8.self) : ""
         let startTime = unsafe startTime(of: pidAndNameInfo)
-        let hash = codeHash(attributes: [kSecGuestAttributePid: pid])
-        return .init(pid: pid, processName: procName, appName: appName(for: pid), iconURL: iconURL(for: pid), path: path, validSignature: hash != nil, parentPID: ppid, codeHash: hash, startTime: startTime)
+        let verification = verify(attributes: [kSecGuestAttributePid: pid])
+        return .init(pid: pid, processName: procName, appName: appName(for: pid), iconURL: iconURL(for: pid),
+                     path: path, verification: verification, parentPID: ppid, startTime: startTime)
     }
 
     private func startTime(of info: kinfo_proc) -> UInt64? {
@@ -71,7 +73,7 @@ extension SigningRequestTracer {
         return started.tv_sec > 0 ? UInt64(started.tv_sec) * 1_000_000 + UInt64(started.tv_usec) : nil
     }
 
-    private func codeHash(attributes: [CFString: Any]) -> Data? {
+    private func verify(attributes: [CFString: Any]) -> CodeVerification {
         var code: SecCode?
         var staticCode: SecStaticCode?
         var info: CFDictionary?
@@ -84,11 +86,17 @@ extension SigningRequestTracer {
             dynamic[kSecGuestAttributeDynamicCode] = true
             status = unsafe SecCodeCopyGuestWithAttributes(nil, dynamic as CFDictionary, [], &code)
         }
-        guard status == errSecSuccess,
-              let code, SecCodeCheckValidity(code, flags, nil) == errSecSuccess,
-              unsafe SecCodeCopyStaticCode(code, [], &staticCode) == errSecSuccess, let staticCode,
-              unsafe SecCodeCopySigningInformation(staticCode, [], &info) == errSecSuccess else { return nil }
-        return (info as? [CFString: Any])?[kSecCodeInfoUnique] as? Data
+        guard status == errSecSuccess, let code else { return .failure(.init(status: status)) }
+        status = SecCodeCheckValidity(code, flags, nil)
+        guard status == errSecSuccess else { return .failure(.init(status: status)) }
+        status = unsafe SecCodeCopyStaticCode(code, [], &staticCode)
+        guard status == errSecSuccess, let staticCode else { return .failure(.init(status: status)) }
+        status = unsafe SecCodeCopySigningInformation(staticCode, [], &info)
+        guard status == errSecSuccess else { return .failure(.init(status: status)) }
+        guard let hash = (info as? [CFString: Any])?[kSecCodeInfoUnique] as? Data, !hash.isEmpty else {
+            return .failure(.missingCodeHash)
+        }
+        return .success(hash)
     }
 
     /// Looks up the URL for the icon of a process ID, if it has one.
@@ -115,4 +123,21 @@ extension SigningRequestTracer {
         NSRunningApplication(processIdentifier: pid)?.localizedName
     }
 
+}
+
+extension CodeVerificationFailure {
+    init(status: OSStatus) {
+        self = switch status {
+        case errSecErrnoBase + EPERM, errSecErrnoBase + EACCES: .permissionDenied
+        case errSecCSUnsigned: .unsigned
+        case errSecCSSignatureInvalid, errSecCSSignatureFailed: .invalidSignature
+        // An unreadable file doesn't necessarily mean macOS denied access.
+        case errSecCSSignatureNotVerifiable: .unreadable
+        case errSecCSStaticCodeChanged: .executableChanged
+        case errSecCSStaticCodeNotFound, errSecErrnoBase + ENOENT: .fileUnavailable
+        case errSecCSNoSuchCode, errSecErrnoBase + ESRCH: .processUnavailable
+        case errSecSuccess: .missingCodeHash
+        default: .system(status)
+        }
+    }
 }

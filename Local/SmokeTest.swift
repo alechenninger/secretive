@@ -60,7 +60,7 @@ enum SmokeTest {
             precondition(Set(store.secrets.map { $0.authenticationRequirement }) == Set(policies))
             print("Verified settings and certificate persistence")
             let message = Data("Local P-384 signing test".utf8)
-            let origin = SigningRequestProvenance(root: .init(pid: 1, processName: "SmokeTest", appName: nil, iconURL: nil, path: "", validSignature: false, parentPID: nil))
+            let origin = SigningRequestProvenance(root: .init(pid: 1, processName: "SmokeTest", appName: nil, iconURL: nil, path: "", verification: .failure(.processUnavailable), parentPID: nil))
             for key in store.secrets {
                 precondition(key.name == key.authenticationRequirement.rawValue)
                 let context = LAContext()
@@ -132,8 +132,8 @@ enum SmokeTest {
         ))
         let hash = Data([1])
         let origin = SigningRequestProvenance(root: .init(pid: getpid(), processName: "SmokeTest",
-            appName: "SmokeTest", iconURL: nil, path: CommandLine.arguments[0], validSignature: true,
-            parentPID: nil, codeHash: hash, startTime: 1), peerCodeHash: hash)
+            appName: "SmokeTest", iconURL: nil, path: CommandLine.arguments[0], verification: .success(hash),
+            parentPID: nil, startTime: 1), peerVerification: .success(hash))
         let other = NSWindow(contentRect: .init(x: 100, y: 100, width: 200, height: 100),
                              styleMask: [.titled], backing: .buffered, defer: false)
         let review = NSWindow(contentRect: .init(x: 100, y: 100, width: 620, height: 460),
@@ -190,14 +190,15 @@ enum SmokeTest {
             let trace = session.provenance
             guard let peer = trace.chain.first, let hash = trace.peerCodeHash, peer.codeHash == hash,
                   peer.path == "/usr/bin/ssh-add", let shell = trace.chain.dropFirst().first,
-                  shell.path == shellPath, shell.validSignature, shell.codeHash != nil,
+                  shell.path == shellPath, shell.displayName == URL(filePath: shellPath).lastPathComponent,
+                  shell.validSignature, shell.codeHash != nil,
                   shell.startTime != nil, peer.parentPID == shell.pid else {
                 for process in trace.chain.prefix(2) {
-                    print(process.path, "verified:", process.validSignature)
+                    print(process.displayName, process.path, process.verification)
                 }
                 exit(1)
             }
-            print("Verified socket peer and sandboxed shell signature")
+            print("Verified socket peer, sandboxed shell signature and full helper name")
             return
         }
         exit(1)

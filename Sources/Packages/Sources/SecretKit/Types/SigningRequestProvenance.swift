@@ -10,13 +10,13 @@ public struct SigningRequestProvenance: Hashable, Sendable {
 
     public var date: Date
 
-    /// Code directory hash verified using the socket peer's audit token.
-    public let peerCodeHash: Data?
+    /// Independent verification using the socket peer's audit token, when available.
+    public let peerVerification: CodeVerification?
 
-    public init(root: Process, date: Date = .now, peerCodeHash: Data? = nil) {
+    public init(root: Process, date: Date = .now, peerVerification: CodeVerification? = nil) {
         self.chain = [root]
         self.date = date
-        self.peerCodeHash = peerCodeHash
+        self.peerVerification = peerVerification
     }
 
 }
@@ -27,6 +27,8 @@ extension SigningRequestProvenance {
     public var origin: Process {
         chain.last!
     }
+
+    public var peerCodeHash: Data? { try? peerVerification?.get() }
 
     /// A boolean describing whether all processes in the request chain had a valid code signature.
     public var intact: Bool {
@@ -50,9 +52,7 @@ extension SigningRequestProvenance {
         public let iconURL: URL?
         /// The path the process exists at.
         public let path: String
-        /// A boolean describing whether or not the process has a valid code signature.
-        public let validSignature: Bool
-        public let codeHash: Data?
+        public let verification: CodeVerification
         public let startTime: UInt64?
         /// The pid of the process's parent.
         public let parentPID: Int32?
@@ -64,25 +64,52 @@ extension SigningRequestProvenance {
         ///   - appName: A user-facing name for the application, if one exists.
         ///   - iconURL: An icon representation of the application, if one exists.
         ///   - path: The path the process exists at.
-        ///   - validSignature: A boolean describing whether or not the process has a valid code signature.
+        ///   - verification: The verified code directory hash or the reason verification failed.
         ///   - parentPID: The pid of the process's parent.
-        public init(pid: Int32, processName: String, appName: String?, iconURL: URL?, path: String, validSignature: Bool, parentPID: Int32?, codeHash: Data? = nil, startTime: UInt64? = nil) {
+        public init(pid: Int32, processName: String, appName: String?, iconURL: URL?, path: String, verification: CodeVerification, parentPID: Int32?, startTime: UInt64? = nil) {
             self.pid = pid
             self.processName = processName
             self.appName = appName
             self.iconURL = iconURL
             self.path = path
-            self.validSignature = validSignature
+            self.verification = verification.flatMap { $0.isEmpty ? .failure(.missingCodeHash) : .success($0) }
             self.parentPID = parentPID
-            self.codeHash = codeHash
             self.startTime = startTime
         }
 
         /// The best user-facing name to display for the process.
         public var displayName: String {
-            appName ?? processName
+            if let appName, !appName.isEmpty { return appName }
+            // The kernel's short process name can truncate executable names to 16 bytes.
+            if let filename = path.split(separator: "/").last { return String(filename) }
+            return processName
+        }
+
+        /// Whether the process has a valid code signature.
+        public var validSignature: Bool { codeHash != nil }
+        public var codeHash: Data? { try? verification.get() }
+
+        public var verificationFailure: CodeVerificationFailure? {
+            if case .failure(let reason) = verification { return reason }
+            return path.isEmpty ? .pathUnavailable : nil
         }
 
     }
 
+}
+
+/// Only a successful verification supplies a code directory hash for matching.
+public typealias CodeVerification = Result<Data, CodeVerificationFailure>
+
+public enum CodeVerificationFailure: Error, Hashable, Sendable {
+    case permissionDenied
+    case unsigned
+    case invalidSignature
+    case unreadable
+    case executableChanged
+    case fileUnavailable
+    case processUnavailable
+    case pathUnavailable
+    case missingCodeHash
+    case system(OSStatus)
 }

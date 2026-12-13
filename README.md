@@ -27,7 +27,9 @@ Run your command. When a key needs authentication, Secretive opens the review wi
 
 The initial selection is the current app instance for five minutes. Secretive remembers your last confirmed caller and duration separately for SSH and Git. It suggests them again only for the same key, verified executable chain and destination or signing namespace. A saved choice always requires fresh confirmation after the approval ends. **Allow Once** and **Allow Batch Once** leave these defaults unchanged.
 
-The tree starts with the app. Each indented program was started by the program above it. Open **Verification details** to inspect process IDs and paths. Every matching request must use the same key and the same signed programs in the same order.
+The tree starts with the app. Each indented program was started by the program above it. Secretive shows the app name or executable filename when available. Open **Verification details** to inspect process IDs, paths and the reason for each warning. Every matching request must use the same key and the same signed programs in the same order.
+
+If macOS denies Secretive permission to inspect a program, its signature is unknown. Secretive reports unsigned programs and invalid signatures separately. Any failed check limits the request to **Allow Once** or **Deny**.
 
 - **This instance** requires the same running process and selects its parents too. Choose it on a shell to limit the approval to that shell session.
 - **Any instance** allows new runs of that program and the programs below it. Choose it on the top row to include other app instances and relaunches during the approval.

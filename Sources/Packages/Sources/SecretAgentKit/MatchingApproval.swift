@@ -1,6 +1,7 @@
 import CryptoKit
 import Foundation
 import SecretKit
+import Security
 import SettingsKit
 
 public enum ApprovalDuration: Int, CaseIterable, Codable, Hashable, Sendable {
@@ -196,14 +197,47 @@ extension ApprovalRestriction {
             String(localized: "Only SSH logins and Git signatures support timed approvals.")
         case .unverifiedSession:
             String(localized: "This agent connection cannot be reused for this type of request.")
-        case .unverifiedPeer:
+        case .unverifiedPeer(let failure?):
+            failure.explanation(for: String(localized: "the connected client"))
+        case .unverifiedPeer(nil):
             String(localized: "Secretive couldn’t verify the client connected to the agent socket.")
-        case .unverifiedProcess(let name):
-            String(localized: "Secretive couldn’t verify the executable for “\(name)”.")
+        case .unverifiedProcess(let name, let failure):
+            failure.explanation(for: name)
         case .brokenChain:
             String(localized: "Secretive couldn’t verify the chain of calling processes.")
         case .unknownOrigin:
             String(localized: "Secretive couldn’t identify the running app that started this request.")
+        }
+    }
+}
+
+extension CodeVerificationFailure {
+    public func explanation(for name: String) -> String {
+        switch self {
+        case .permissionDenied:
+            String(localized: "macOS denied Secretive permission to inspect “\(name)”.")
+        case .unsigned:
+            String(localized: "“\(name)” has no code signature.")
+        case .invalidSignature:
+            String(localized: "The code signature for “\(name)” is invalid.")
+        case .unreadable:
+            String(localized: "macOS couldn’t read the executable for “\(name)”.")
+        case .executableChanged:
+            String(localized: "The file on disk differs from the running copy of “\(name)”.")
+        case .fileUnavailable:
+            String(localized: "macOS couldn’t find the executable for “\(name)” on disk.")
+        case .processUnavailable:
+            String(localized: "Secretive couldn’t locate the running process “\(name)”.")
+        case .pathUnavailable:
+            String(localized: "Secretive couldn’t determine the executable path for “\(name)”.")
+        case .missingCodeHash:
+            String(localized: "macOS didn’t return a code signature hash for “\(name)”.")
+        case .system(let status):
+            if let message = SecCopyErrorMessageString(status, nil) as String? {
+                String(localized: "macOS couldn’t verify “\(name)” (\(String(status))). \(message)")
+            } else {
+                String(localized: "macOS couldn’t verify “\(name)” (error \(String(status))).")
+            }
         }
     }
 }

@@ -52,8 +52,8 @@ public enum ApprovalRestriction: Error, Hashable, Sendable {
     case invalidUsername
     case unsupportedTarget
     case unverifiedSession
-    case unverifiedPeer
-    case unverifiedProcess(String)
+    case unverifiedPeer(CodeVerificationFailure?)
+    case unverifiedProcess(String, CodeVerificationFailure)
     case brokenChain
     case unknownOrigin
 }
@@ -65,10 +65,12 @@ public struct MatchingApprovalScope: Hashable, Sendable {
         let path: String
         let codeHash: Data
 
-        init?(_ process: SigningRequestProvenance.Process) {
-            guard process.validSignature, let codeHash = process.codeHash, !process.path.isEmpty else { return nil }
+        init(_ process: SigningRequestProvenance.Process) throws(ApprovalRestriction) {
+            guard let hash = process.codeHash, !process.path.isEmpty else {
+                throw .unverifiedProcess(process.displayName, process.verificationFailure ?? .missingCodeHash)
+            }
             self.path = process.path
-            self.codeHash = codeHash
+            self.codeHash = hash
         }
     }
 
@@ -115,12 +117,9 @@ public struct MatchingApprovalScope: Hashable, Sendable {
         guard mayReuseApproval else { throw .unverifiedSession }
 
         let processes = provenance.chain
-        var chain: [Executable] = []
-        for process in processes {
-            guard let executable = Executable(process) else { throw .unverifiedProcess(process.displayName) }
-            chain.append(executable)
-        }
-        guard let peer = chain.first, peer.codeHash == provenance.peerCodeHash else { throw .unverifiedPeer }
+        let chain = try processes.map(Executable.init)
+        if case .failure(let failure) = provenance.peerVerification { throw .unverifiedPeer(failure) }
+        guard let peer = chain.first, peer.codeHash == provenance.peerCodeHash else { throw .unverifiedPeer(nil) }
         guard zip(processes, processes.dropFirst()).allSatisfy({ $0.0.parentPID == $0.1.pid }) else {
             throw .brokenChain
         }

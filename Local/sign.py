@@ -11,7 +11,8 @@ import tempfile
 def check_caller(tmp):
     # A copy outside the sandbox exercises the same access restrictions as
     # a Homebrew shell, even on machines without Homebrew installed.
-    shell = Path(tmp, "bash")
+    # Use a filename longer than the kernel's short process name.
+    shell = Path(tmp, "Test Shell Helper (Plugin)")
     shutil.copy("/bin/bash", shell)
     subprocess.run(["/usr/bin/codesign", "--force", "-s", "-", shell], check=True)
     with subprocess.Popen([sys.argv[1], str(shell.resolve()), "check-caller"], stdout=subprocess.PIPE) as agent:

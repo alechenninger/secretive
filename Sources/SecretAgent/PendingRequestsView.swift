@@ -215,6 +215,21 @@ private struct RequestReview: View {
                     if row == unavailable {
                         Text("Unavailable").foregroundStyle(.secondary)
                     }
+                    if let failure = process.verificationFailure {
+                        let explanation = failure.explanation(for: process.displayName)
+                        Group {
+                            if failure == .permissionDenied {
+                                Label("Access denied", systemImage: "lock")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            } else {
+                                Image(systemName: "exclamationmark.triangle")
+                                    .foregroundStyle(.orange)
+                            }
+                        }
+                        .accessibilityLabel(explanation)
+                        .help(explanation)
+                    }
                     Spacer()
                     if selection != nil {
                         instancePicker(row: row, process: process)
@@ -228,7 +243,12 @@ private struct RequestReview: View {
                     let process = chain[row]
                     HStack(alignment: .firstTextBaseline) {
                         Text("PID \(String(process.pid))")
-                        Text(process.path.isEmpty ? process.displayName : process.path)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(process.path.isEmpty ? process.displayName : process.path)
+                            if let failure = process.verificationFailure {
+                                Text(failure.explanation(for: process.displayName))
+                            }
+                        }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .textSelection(.enabled)
