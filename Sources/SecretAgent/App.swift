@@ -130,6 +130,7 @@ struct SecretAgent: AgentLifecycle {
             }
         }
         .windowStyle(.hiddenTitleBar)
+        .defaultSize(width: 660, height: 360)
         .windowResizability(.contentSize)
         .restorationBehavior(.disabled)
     }

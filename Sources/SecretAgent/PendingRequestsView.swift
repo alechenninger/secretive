@@ -13,10 +13,14 @@ struct PendingRequestsView: View {
     @Environment(\.settingsStore) private var settingsStore
 
     var body: some View {
+        let groups = authenticationHandler.reviewID == reviewID ? authenticationHandler.requestGroups : []
         ScrollView {
             VStack(spacing: 16) {
-                ForEach(authenticationHandler.reviewID == reviewID ? authenticationHandler.requestGroups : [], id: \.first?.id) { requests in
+                ForEach(groups, id: \.first?.id) { requests in
                     if let first = requests.first {
+                        if first.id != groups.first?.first?.id {
+                            Divider()
+                        }
                         RequestReview(
                             first: first, requests: requests, handler: authenticationHandler,
                             selection: authenticationHandler.suggestedApproval(for: first)
@@ -24,9 +28,11 @@ struct PendingRequestsView: View {
                     }
                 }
             }
-            .safeAreaPadding(20)
+            .padding(20)
         }
-        .frame(minWidth: 620, idealWidth: 660, minHeight: 430, idealHeight: 460)
+        // Fit short reviews to their contents and scroll longer queues.
+        .frame(minWidth: 620, maxHeight: 600)
+        .fixedSize(horizontal: false, vertical: true)
         .background {
             ReviewWindowFocus { authenticationHandler.reviewID == reviewID }
         }
@@ -105,8 +111,6 @@ private struct RequestReview: View {
             }
             actions
         }
-        .padding(20)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
         .disabled(handler.isAuthenticating)
     }
 

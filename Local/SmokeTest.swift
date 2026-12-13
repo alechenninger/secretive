@@ -144,7 +144,16 @@ enum SmokeTest {
                   suggestion.scope.pid == getpid(), suggestion.duration == .fiveMinutes else { exit(1) }
             other.makeKeyAndOrderFront(nil)
             review.orderBack(nil)
-            review.contentView = NSHostingView(rootView: PendingRequestsView(authenticationHandler: handler, reviewID: id))
+            let content = NSHostingController(rootView: PendingRequestsView(authenticationHandler: handler, reviewID: id))
+            let available = review.contentLayoutRect.size
+            let size = content.sizeThatFits(in: available)
+            guard size.height > 0, size.height < available.height else {
+                print("Expected the window to shrink to a single Git review", size)
+                exit(1)
+            }
+            review.setContentSize(size)
+            review.contentViewController = content
+            print("Single Git review fits in", size)
         }
         Task {
             _ = await agent.handle(request: request, provenance: origin, hosts: nil)
